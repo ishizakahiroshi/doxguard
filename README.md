@@ -420,4 +420,6 @@ MIT © Hiroshi Ishizaka (ishizakahiroshi)
   New canonical releases include SOURCE_COMMIT.txt in the checksum manifest.
   npm-only recovery of legacy archives remains supported, with unverified source
   provenance explicitly warned when that marker is unavailable.
+  npm publishing runs in the `release` environment: only `v*` tag refs may use it,
+  and each run waits for maintainer approval. Dispatch npm-only recovery on the tag ref.
 - See [SECURITY.md](SECURITY.md) before reporting a possible vulnerability.

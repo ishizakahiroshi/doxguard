@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag (for npm-only recovery)"
+        description: "Existing release tag (for npm-only recovery; dispatch on the same tag ref)"
         required: true
         type: string
       npm_only:
@@ -234,6 +234,10 @@ jobs:
     needs: [resolve-source, build, github-release]
     if: ${{ always() && needs.resolve-source.result == 'success' && (needs.github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.npm_only)) }}
     runs-on: ubuntu-latest
+    # The release environment accepts only v* tag refs and waits for a
+    # maintainer's approval. Dispatch npm-only recovery on the tag ref
+    # (gh workflow run release.yml --ref vX.Y.Z ...).
+    environment: release
     permissions:
       contents: read
       id-token: write
