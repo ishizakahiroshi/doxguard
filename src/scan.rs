@@ -738,10 +738,11 @@ fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eli
     if mode == ScanMode::Paths && configured_path_exempt(path, cwd, config) {
         return Eligibility::QuietSkip;
     }
+    // Only the built-in exemptions skip a file outright. Explicit `exemptPaths`
+    // fall through to the WatchlistOnly kind below.
     if mode != ScanMode::Paths
-        && config.include_default_exempt_paths
         && config
-            .all_exempt_paths()
+            .default_exempt_paths()
             .any(|exempt| path_is_exempt(path, exempt))
     {
         return Eligibility::QuietSkip;

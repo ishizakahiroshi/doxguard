@@ -773,3 +773,38 @@ fn linked_ancestor_of_explicit_path_is_read_with_one_notice() {
     assert_eq!(output.status.code(), Some(0));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("linked directory"));
 }
+
+#[test]
+fn explicit_exemption_keeps_watchlist_with_default_exemptions_on() {
+    let temp = tempdir().unwrap();
+    let cwd = temp.path();
+    repo(cwd);
+    config(cwd, "SyntheticNeedle\n");
+    let path = cwd.join("doxguard.config.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings["includeDefaultExemptPaths"] = serde_json::json!(true);
+    settings["exemptPaths"] = serde_json::json!(["generated/"]);
+    settings["structural"]["privateIp"] = serde_json::json!(true);
+    fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    fs::create_dir(cwd.join("generated")).unwrap();
+    fs::write(
+        cwd.join("generated/report.txt"),
+        "owner=SyntheticNeedle\nserver=192.168.50.9\n",
+    )
+    .unwrap();
+    git(cwd, &["add", "--", "generated/report.txt"]);
+    for mode in ["--staged", "--all-tracked"] {
+        let report = blocked(cwd, &[mode]);
+        let hits = report["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{mode}: {report}");
+        assert_eq!(hits[0]["file"], "generated/report.txt");
+        assert_eq!(hits[0]["matched"], "SyntheticNeedle");
+    }
+    git(cwd, &["commit", "-qm", "synthetic exempt file"]);
+    let report = blocked(cwd, &["--history"]);
+    let hits = report["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "--history: {report}");
+    assert_eq!(hits[0]["file"], "generated/report.txt");
+    assert_eq!(hits[0]["matched"], "SyntheticNeedle");
+}

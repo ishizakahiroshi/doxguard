@@ -316,11 +316,17 @@ impl Config {
         self.fail_on_skip = true;
     }
 
-    pub fn all_exempt_paths(&self) -> impl Iterator<Item = &str> {
+    /// Built-in repository exemptions only, and only when `includeDefaultExemptPaths`
+    /// is on. These skip a file entirely; explicit `exemptPaths` never do.
+    pub fn default_exempt_paths(&self) -> impl Iterator<Item = &str> {
         DEFAULT_EXEMPT_PATHS
             .iter()
             .copied()
             .filter(|_| self.include_default_exempt_paths)
+    }
+
+    pub fn all_exempt_paths(&self) -> impl Iterator<Item = &str> {
+        self.default_exempt_paths()
             .chain(self.exempt_paths.iter().map(String::as_str))
     }
 

@@ -9,6 +9,10 @@ All notable changes to doxguard are documented here.
 - npm publishing runs in the `release` environment, which accepts only `v*` tags and waits for maintainer approval. npm-only recovery is dispatched on the tag ref. / npm への公開は `release` 環境で動き、`v*` のタグだけを受け付け、保守者の承認を待つようにしました。npm だけの再公開は、そのタグを指定して起動します。
 - The release, validate and pages workflows reference every third-party action by full commit SHA, and a test checks every tracked workflow for it. / release・validate・pages の workflow で、外部の action をすべて commit の SHA で参照するようにし、追跡しているすべての workflow をテストで確かめるようにしました。
 
+### Fixed
+
+- With `includeDefaultExemptPaths: true`, explicit `exemptPaths` keep watchlist matching in `--staged`, `--diff`, `--all-tracked`, `--packaged` and `--history`, as documented; only the built-in exemptions skip a file entirely. Repositories combining both settings may see new watchlist findings in exempt files. / `includeDefaultExemptPaths: true` のときも、明示した `exemptPaths` のファイルで監視語の照合を続けるようにしました（README のとおり）。ファイルを丸ごと飛ばすのは組み込みの免除だけです。両方を設定しているリポジトリでは、免除したファイルの監視語が新たに検出されることがあります。
+
 ## [0.3.1] - 2026-11-15
 
 ### Fixed
