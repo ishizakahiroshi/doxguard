@@ -15,6 +15,7 @@ All notable changes to doxguard are documented here.
 - The built-in private IPv4 and email patterns use ASCII word boundaries, so values written directly against Japanese (or other non-ASCII) text are found. / 組み込みの private IPv4 とメールの検査で、日本語などの文字に空白なしでつながった値も検出するようにしました。
 - An IPv4 address followed by a sentence-final period is found; a period counts as part of a longer dotted value only when a digit follows it. / 文末のピリオドが続く IPv4 アドレスも検出するようにしました。ピリオドの後に数字が続くときだけ、長い番号の一部とみなします。
 - The POSIX home path pattern also finds a home path that ends at the user name (no trailing `/`). Matches that had a trailing `/` are unchanged. / ユーザー名で終わる（末尾に `/` の無い）POSIX のホームパスも検出するようにしました。末尾に `/` がある場合の一致は今までと同じです。
+- `watch add --stdin` strips a leading byte order mark, so the first term from a file saved as "UTF-8 with BOM" is added as written and matches. / `watch add --stdin` で入力の先頭の BOM を外し、「UTF-8（BOM 付き）」で保存したファイルの最初の語も、そのまま追加されて一致するようにしました。
 
 ## [0.3.1] - 2026-11-15
 

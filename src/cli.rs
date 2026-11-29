@@ -641,7 +641,13 @@ fn run_watch_add(args: &WatchAddArgs) -> Result<u8> {
         let text = String::from_utf8(bytes).map_err(|_| {
             anyhow::anyhow!("standard input is not valid UTF-8. Send the terms as UTF-8 text")
         })?;
-        terms.extend(text.lines().map(str::to_owned));
+        // Same as --path-from: a file saved as "UTF-8 with BOM" must not glue
+        // U+FEFF onto the first term, which would then never match.
+        terms.extend(
+            text.trim_start_matches('\u{feff}')
+                .lines()
+                .map(str::to_owned),
+        );
     }
     let cwd = std::env::current_dir()?;
     let repo_root = scan::repository_root(&cwd).unwrap_or_else(|_| cwd.clone());
