@@ -1,0 +1,157 @@
+//! Boundary handling of the built-in structural patterns: values written
+//! directly against Japanese text, sentence-final periods after an IPv4
+//! address, and POSIX home paths that end at the user name.
+
+use doxguard::{config::Config, patterns};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+
+fn run(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_doxguard"))
+        .current_dir(cwd)
+        .args(args)
+        .env_remove("DOXGUARD_CONFIG")
+        .output()
+        .unwrap()
+}
+
+/// Scan `body` as fixture.txt with the given structural settings and return
+/// `(line_number, source)` for every hit, sorted.
+fn hits(structural: serde_json::Value, body: &str) -> Vec<(u64, String)> {
+    let temp = tempdir().unwrap();
+    let config = serde_json::json!({"structural": structural, "failOnSkip": true});
+    fs::write(temp.path().join("doxguard.config.json"), config.to_string()).unwrap();
+    fs::write(temp.path().join("fixture.txt"), body).unwrap();
+    let output = run(
+        temp.path(),
+        &["scan", "--path", "fixture.txt", "--format", "json"],
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "scan did not print JSON: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let mut found: Vec<(u64, String)> = report["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["line_number"].as_u64().unwrap(),
+                hit["source"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn only(name: &str) -> serde_json::Value {
+    let mut structural = serde_json::json!({
+        "windowsPath": false, "posixHome": false, "privateIp": false, "email": false,
+        "domain": false, "ipv4": false, "privateRepoPath": false
+    });
+    structural[name] = serde_json::Value::Bool(true);
+    structural
+}
+
+fn lines_hit(found: &[(u64, String)]) -> Vec<u64> {
+    found.iter().map(|(line, _)| *line).collect()
+}
+
+#[test]
+fn default_private_ip_is_found_directly_next_to_japanese_text() {
+    let found = hits(
+        only("privateIp"),
+        concat!(
+            "IPは192.168.1.10です\n",
+            "接続先10.0.0.5です\n",
+            "サーバー172.16.0.9に接続\n",
+            // ASCII neighbours keep their old meaning: no hit.
+            "build10.0.0.5\n",
+            "id_192.168.1.10\n",
+            "110.0.0.1\n",
+        ),
+    );
+    assert_eq!(lines_hit(&found), [1, 2, 3], "{found:?}");
+    assert!(found.iter().all(|(_, source)| source.contains("RFC1918")));
+}
+
+#[test]
+fn default_email_is_found_directly_next_to_japanese_text() {
+    let found = hits(
+        only("email"),
+        concat!(
+            // example.com is on the default allow list, so use other reserved names.
+            "連絡先はuser@corp.example.testです\n",
+            "お問い合わせはinfo@example.orgまで\n",
+            "担当者staff@mail.example.netへ\n",
+            // Retina image names stay quiet next to Japanese text too.
+            "画像icon@2x.pngを使う\n",
+        ),
+    );
+    assert_eq!(lines_hit(&found), [1, 2, 3], "{found:?}");
+    assert!(found.iter().all(|(_, source)| source.contains("Email")));
+}
+
+#[test]
+fn ipv4_before_a_sentence_final_period_is_found() {
+    let found = hits(
+        only("privateIp"),
+        concat!(
+            "The NAS is at 192.168.1.20.\n",
+            "host 10.0.0.5, 10.0.0.6.\n",
+            // A following digit still means a longer dotted value.
+            "version 10.0.0.5.1\n",
+            "10.0.0.5.12 build\n",
+        ),
+    );
+    assert_eq!(lines_hit(&found), [1, 2, 2], "{found:?}");
+
+    let found = hits(
+        only("ipv4"),
+        concat!(
+            "Use 203.0.113.9.\n",
+            "release 1.2.3.4.5\n",
+            "999.192.0.2.9\n",
+        ),
+    );
+    assert_eq!(lines_hit(&found), [1], "{found:?}");
+}
+
+#[test]
+fn posix_home_path_without_trailing_slash_is_found() {
+    // Built at run time so the source holds no POSIX home path.
+    let home = format!("/{}/{}", "home", "synthetic-user");
+    let users = format!("/{}/{}", "Users", "synthetic-user");
+    let body = format!(
+        "HOME={home}\ncd {home}\n{{\"cwd\": \"{users}\"}}\nsee {home}/project\nonly /home/ here\n"
+    );
+    let found = hits(only("posixHome"), &body);
+    assert_eq!(lines_hit(&found), [1, 2, 3, 4], "{found:?}");
+}
+
+#[test]
+fn posix_home_path_keeps_the_trailing_slash_in_the_match() {
+    let config = Config::default();
+    let built = patterns::build(&config).unwrap();
+    let home = built
+        .iter()
+        .find(|pattern| pattern.name == "POSIX home path")
+        .unwrap();
+    let with_slash = format!("see /{}/{}/project", "home", "synthetic-user");
+    assert_eq!(
+        home.regex.find(&with_slash).unwrap().as_str(),
+        format!("/{}/{}/", "home", "synthetic-user")
+    );
+    let bare = format!("HOME=/{}/{}", "Users", "synthetic-user");
+    assert_eq!(
+        home.regex.find(&bare).unwrap().as_str(),
+        format!("/{}/{}", "Users", "synthetic-user")
+    );
+}

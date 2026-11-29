@@ -12,6 +12,9 @@ All notable changes to doxguard are documented here.
 ### Fixed
 
 - With `includeDefaultExemptPaths: true`, explicit `exemptPaths` keep watchlist matching in `--staged`, `--diff`, `--all-tracked`, `--packaged` and `--history`, as documented; only the built-in exemptions skip a file entirely. Repositories combining both settings may see new watchlist findings in exempt files. / `includeDefaultExemptPaths: true` のときも、明示した `exemptPaths` のファイルで監視語の照合を続けるようにしました（README のとおり）。ファイルを丸ごと飛ばすのは組み込みの免除だけです。両方を設定しているリポジトリでは、免除したファイルの監視語が新たに検出されることがあります。
+- The built-in private IPv4 and email patterns use ASCII word boundaries, so values written directly against Japanese (or other non-ASCII) text are found. / 組み込みの private IPv4 とメールの検査で、日本語などの文字に空白なしでつながった値も検出するようにしました。
+- An IPv4 address followed by a sentence-final period is found; a period counts as part of a longer dotted value only when a digit follows it. / 文末のピリオドが続く IPv4 アドレスも検出するようにしました。ピリオドの後に数字が続くときだけ、長い番号の一部とみなします。
+- The POSIX home path pattern also finds a home path that ends at the user name (no trailing `/`). Matches that had a trailing `/` are unchanged. / ユーザー名で終わる（末尾に `/` の無い）POSIX のホームパスも検出するようにしました。末尾に `/` がある場合の一致は今までと同じです。
 
 ## [0.3.1] - 2026-11-15
 

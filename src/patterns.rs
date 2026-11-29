@@ -63,8 +63,12 @@ impl StructuralPattern {
                         && line[span.end + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())))
             }
             Some(AllowRule::Ipv4) => {
+                // A '.' after the address only continues it when a digit follows;
+                // otherwise it ends the sentence (`... 192.0.2.1.`).
                 !before.is_some_and(|c| c.is_ascii_digit() || c == '.')
-                    && !after.is_some_and(|c| c.is_ascii_digit() || c == '.')
+                    && !after.is_some_and(|c| c.is_ascii_digit())
+                    && !(after == Some('.')
+                        && line[span.end + 1..].starts_with(|c: char| c.is_ascii_digit()))
             }
             Some(AllowRule::Email) => {
                 let trailing_domain = after == Some('.')
@@ -186,7 +190,9 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
     if config.structural.posix_home {
         patterns.push(pattern(
             "POSIX home path",
-            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/",
+            // The trailing '/' is optional so a path that ends at the user name
+            // (`HOME=/home/<user>`) also hits; when present it stays in the match.
+            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/?",
             "Replace the home path with ~/ or a placeholder / ホームパスを ~/ またはプレースホルダーへ置き換えてください",
             None,
         ));
@@ -194,9 +200,12 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
     if config.structural.private_ip && !config.structural.ipv4 {
         // Real octets only (0-255, zero padding allowed) so version strings like
         // 10.999.0.1 stay quiet while inventory-style 192.168.001.100 still hits.
+        // ASCII word boundaries: a Unicode `\b` sees no boundary between a
+        // Japanese character and a digit, which hid an address written with no
+        // space between it and the surrounding Japanese text.
         const OCTET: &str = r"(?:25[0-5]|2[0-4]\d|[01]?\d?\d)";
         let private_ip = format!(
-            r"\b(?:10\.{OCTET}\.{OCTET}\.{OCTET}|172\.(?:1[6-9]|2\d|3[01])\.{OCTET}\.{OCTET}|192\.168\.{OCTET}\.{OCTET})\b"
+            r"(?-u:\b)(?:10\.{OCTET}\.{OCTET}\.{OCTET}|172\.(?:1[6-9]|2\d|3[01])\.{OCTET}\.{OCTET}|192\.168\.{OCTET}\.{OCTET})(?-u:\b)"
         );
         patterns.push(pattern(
             "Private IPv4 (RFC1918)",
@@ -233,7 +242,9 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
     if config.structural.email {
         patterns.push(pattern(
             "Email address (not on public allowlist)",
-            r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}\b",
+            // ASCII word boundaries so addresses written directly against
+            // Japanese text are still found (see the private IPv4 pattern).
+            r"(?-u:\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}(?-u:\b)",
             "Remove the non-public email or add an explicitly public address/domain to allow / 非公開メールを削除するか、公開済みと確認したアドレスまたはドメインを許可設定へ追加してください",
             Some(AllowRule::Email),
         ));
