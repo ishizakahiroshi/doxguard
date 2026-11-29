@@ -141,9 +141,14 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
         {
             ContentLoad::CoverageSkip("oversize staged blob")
         } else {
-            match String::from_utf8(git(cwd, &["cat-file", "blob", oid])?) {
-                Ok(text) => ContentLoad::Text(text),
-                Err(_) => ContentLoad::CoverageSkip("non-UTF-8 staged blob"),
+            let blob = git(cwd, &["cat-file", "blob", oid])?;
+            if scan::is_lfs_pointer(&blob) {
+                ContentLoad::CoverageSkip(scan::LFS_POINTER_SKIP)
+            } else {
+                match String::from_utf8(blob) {
+                    Ok(text) => ContentLoad::Text(text),
+                    Err(_) => ContentLoad::CoverageSkip("non-UTF-8 staged blob"),
+                }
             }
         };
         contents.insert(path.clone(), content);

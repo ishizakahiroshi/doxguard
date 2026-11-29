@@ -133,6 +133,53 @@ pub(crate) enum ContentLoad {
     CoverageSkip(&'static str),
 }
 
+/// First line of a Git LFS pointer. Git stores only the pointer, so reading
+/// it is not a scan of the tracked content.
+const LFS_POINTER_FIRST_LINE: &str = "version https://git-lfs.github.com/spec/v1";
+/// Git LFS pointers are always smaller than this.
+const LFS_POINTER_MAX_BYTES: u64 = 1024;
+pub(crate) const LFS_POINTER_SKIP: &str = "Git LFS pointer; content not inspected";
+
+fn lfs_pointer_line(size: u64, line_number: usize, line: &str) -> bool {
+    size < LFS_POINTER_MAX_BYTES && line_number == 1 && line == LFS_POINTER_FIRST_LINE
+}
+
+/// Whether in-memory content is a Git LFS pointer rather than real content.
+pub(crate) fn is_lfs_pointer(content: &[u8]) -> bool {
+    let first = content
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let first = first.strip_suffix(b"\r").unwrap_or(first);
+    lfs_pointer_line(
+        content.len() as u64,
+        1,
+        std::str::from_utf8(first).unwrap_or_default(),
+    )
+}
+
+/// Read lines through `read`, withholding them from `on_line` and reporting a
+/// coverage skip when the content of `size` bytes is a Git LFS pointer.
+fn read_unless_lfs_pointer(
+    size: u64,
+    on_line: &mut dyn FnMut(usize, &str),
+    read: impl FnOnce(&mut dyn FnMut(usize, &str)) -> LineRead,
+) -> LineRead {
+    let mut pointer = false;
+    let read = read(&mut |line_number, line| {
+        if lfs_pointer_line(size, line_number, line) {
+            pointer = true;
+        }
+        if !pointer {
+            on_line(line_number, line);
+        }
+    });
+    match read {
+        LineRead::Complete | LineRead::Partial(_) if pointer => LineRead::Skipped(LFS_POINTER_SKIP),
+        read => read,
+    }
+}
+
 const BINARY_EXTENSIONS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".icns", ".cur", ".avif", ".heic",
     ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".exe", ".dll", ".so", ".dylib",
@@ -960,16 +1007,19 @@ fn read_scan_lines(
         Ok(file) => file,
         Err(_) => return LineRead::Skipped("unreadable content"),
     };
+    let size = file.metadata().map_or(u64::MAX, |metadata| metadata.len());
     let reader = BufReader::new(file.take(read_cap(max_file_size)));
-    match for_each_line(reader, mode == ScanMode::Paths, max_file_size, on_line) {
-        Ok(LinesEnd::Complete {
-            replaced: false, ..
-        }) => LineRead::Complete,
-        Ok(LinesEnd::Complete { replaced: true, .. }) => LineRead::Partial("non-UTF-8 content"),
-        Ok(LinesEnd::OverLimit) => LineRead::Skipped("oversize content"),
-        Ok(LinesEnd::NonUtf8) => LineRead::Skipped("non-UTF-8 content"),
-        Err(_) => LineRead::Skipped("unreadable content"),
-    }
+    read_unless_lfs_pointer(size, on_line, |on_line| {
+        match for_each_line(reader, mode == ScanMode::Paths, max_file_size, on_line) {
+            Ok(LinesEnd::Complete {
+                replaced: false, ..
+            }) => LineRead::Complete,
+            Ok(LinesEnd::Complete { replaced: true, .. }) => LineRead::Partial("non-UTF-8 content"),
+            Ok(LinesEnd::OverLimit) => LineRead::Skipped("oversize content"),
+            Ok(LinesEnd::NonUtf8) => LineRead::Skipped("non-UTF-8 content"),
+            Err(_) => LineRead::Skipped("unreadable content"),
+        }
+    })
 }
 
 fn read_staged_lines(
@@ -1031,27 +1081,29 @@ fn read_staged_lines(
     let Ok(mut child) = spawned else {
         return LineRead::Skipped(UNREADABLE);
     };
-    let ended = child.stdout.take().map(|stdout| {
-        // Reading one byte past the probed size detects any mismatch.
-        let reader = BufReader::new(stdout.take(size.saturating_add(1)));
-        for_each_line(reader, false, None, on_line)
-    });
-    if !ended
-        .as_ref()
-        .is_some_and(|ended| staged_read_complete(ended, size, true))
-    {
-        // Stop a blob that is no longer being read instead of draining it.
-        let _ = child.kill();
-    }
-    let exited = child.wait().is_ok_and(|status| status.success());
-    if ended
-        .as_ref()
-        .is_some_and(|ended| staged_read_complete(ended, size, exited))
-    {
-        LineRead::Complete
-    } else {
-        LineRead::Skipped(UNREADABLE)
-    }
+    read_unless_lfs_pointer(size, on_line, |on_line| {
+        let ended = child.stdout.take().map(|stdout| {
+            // Reading one byte past the probed size detects any mismatch.
+            let reader = BufReader::new(stdout.take(size.saturating_add(1)));
+            for_each_line(reader, false, None, on_line)
+        });
+        if !ended
+            .as_ref()
+            .is_some_and(|ended| staged_read_complete(ended, size, true))
+        {
+            // Stop a blob that is no longer being read instead of draining it.
+            let _ = child.kill();
+        }
+        let exited = child.wait().is_ok_and(|status| status.success());
+        if ended
+            .as_ref()
+            .is_some_and(|ended| staged_read_complete(ended, size, exited))
+        {
+            LineRead::Complete
+        } else {
+            LineRead::Skipped(UNREADABLE)
+        }
+    })
 }
 
 /// A staged blob counts as scanned only when exactly the probed number of
@@ -1569,13 +1621,14 @@ fn staged_added_lines(path: &str, cwd: &Path) -> Result<AddedLines> {
             Ok(_) => {}
             Err(_) => break Err(anyhow!("cannot determine staged baseline; diff unreadable")),
         }
-        let Ok(line) = std::str::from_utf8(&buffer) else {
-            break Err(anyhow!("staged baseline diff must be UTF-8"));
-        };
-        if !line.starts_with("@@") {
+        // Content lines may hold any bytes (a non-UTF-8 file is a coverage skip
+        // on its own), so only hunk headers are decoded. The header regex reads
+        // only the ASCII line numbers, so a non-UTF-8 function name is harmless.
+        if !buffer.starts_with(b"@@") {
             continue;
         }
-        match hunk_range(&hunk, line) {
+        let line = String::from_utf8_lossy(&buffer);
+        match hunk_range(&hunk, &line) {
             Ok(range) => ranges.push(range),
             Err(error) => break Err(error),
         }

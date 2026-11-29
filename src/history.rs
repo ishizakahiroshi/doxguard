@@ -343,6 +343,13 @@ pub fn scan_history(
         if blob_bytes > TOTAL_IO_LIMIT {
             bail!("history blob reads exceed 256 MiB");
         }
+        if is_lfs_pointer(&content) {
+            coverage_skips += 1;
+            warnings.push(format!(
+                "WARN: skipped {path} (blob {oid}; {LFS_POINTER_SKIP})"
+            ));
+            continue;
+        }
         let content = match String::from_utf8(content) {
             Ok(content) => content,
             Err(_) => {

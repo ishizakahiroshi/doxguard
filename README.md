@@ -195,8 +195,11 @@ A name you write on the command line is reported as written (for example,
 running `--path <name>` from inside your home folder reports that folder name).
 
 `--strict` (or config `allow.disallowBareAllow` + `failOnSkip`) turns on a harder gate: bare
-`doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / symlink) fail
-when combined with `--block`. Prefer `--strict` in CI.
+`doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / symlink /
+Git LFS pointer) fail when combined with `--block`. Prefer `--strict` in CI.
+
+A Git LFS pointer is only a reference to the tracked content, so it is reported as a
+coverage skip rather than as a scanned file. Fetch the content and scan it with `--path`.
 
 For instruction files that must use only the configured allowlist, also set
 `allow.disallowInlineAllow: true` to ignore all inline allow directives (default: off).
