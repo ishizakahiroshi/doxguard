@@ -65,10 +65,10 @@ impl StructuralPattern {
             Some(AllowRule::Ipv4) => {
                 // A '.' after the address only continues it when a digit follows;
                 // otherwise it ends the sentence (`... 192.0.2.1.`).
-                !before.is_some_and(|c| c.is_ascii_digit() || c == '.')
-                    && !after.is_some_and(|c| c.is_ascii_digit())
-                    && !(after == Some('.')
-                        && line[span.end + 1..].starts_with(|c: char| c.is_ascii_digit()))
+                !(before.is_some_and(|c| c.is_ascii_digit() || c == '.')
+                    || after.is_some_and(|c| c.is_ascii_digit())
+                    || (after == Some('.')
+                        && line[span.end + 1..].starts_with(|c: char| c.is_ascii_digit())))
             }
             Some(AllowRule::Email) => {
                 let trailing_domain = after == Some('.')
