@@ -217,9 +217,10 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
         .into_iter()
         .map(|hit| {
             // A hit in the file or directory name (line 0) has no line context;
-            // it is new when the name is not in HEAD.
+            // it is new unless the part of the path holding the word (a
+            // directory or the file name) is already in HEAD.
             if hit.line_number == 0 {
-                let change = if scan::path_in_head(&hit.file, cwd) {
+                let change = if scan::name_hit_in_head(&hit.file, &hit.matched, cwd) {
                     "existing"
                 } else {
                     "added"

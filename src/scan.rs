@@ -472,6 +472,23 @@ fn path_watchlist_hits(
     matcher: &WatchlistMatcher,
     config: &Config,
 ) -> Vec<ScanHit> {
+    path_watchlist_spans(name, file, blob_oid, matcher, config)
+        .into_iter()
+        .map(|(_, hit)| hit)
+        .collect()
+}
+
+/// Like [`path_watchlist_hits`], with every part of the (slash-separated) name
+/// that holds the hit's word. The matcher reports a word once per name, so
+/// the parts cover every occurrence, not just the reported one; a part is the
+/// name up to the end of the component that holds the end of an occurrence.
+fn path_watchlist_spans(
+    name: &str,
+    file: &str,
+    blob_oid: Option<&str>,
+    matcher: &WatchlistMatcher,
+    config: &Config,
+) -> Vec<(Vec<String>, ScanHit)> {
     if name.is_empty() {
         return Vec::new();
     }
@@ -483,24 +500,83 @@ fn path_watchlist_hits(
     };
     matcher
         .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
-        .map(|(item, span)| ScanHit {
-            blob_oid: blob_oid.map(str::to_owned),
-            file: file.to_owned(),
-            line_number: 0,
-            matched: name[span].to_owned(),
-            variable: None,
-            source: format!("{PATH_SOURCE_PREFIX}{}", item.source),
-            kind: HitKind::Watchlist,
-            suggestion:
-                "Rename the file or directory so its path does not contain the watchlist-derived value"
-                    .to_owned(),
+        .map(|(item, span)| {
+            let parts = occurrence_parts(&name, &haystack, &item.needle);
+            let hit = ScanHit {
+                blob_oid: blob_oid.map(str::to_owned),
+                file: file.to_owned(),
+                line_number: 0,
+                matched: name[span].to_owned(),
+                variable: None,
+                source: format!("{PATH_SOURCE_PREFIX}{}", item.source),
+                kind: HitKind::Watchlist,
+                suggestion:
+                    "Rename the file or directory so its path does not contain the watchlist-derived value"
+                        .to_owned(),
+            };
+            (parts, hit)
         })
         .collect()
 }
 
-/// Whether `path` (repository-relative) exists in `HEAD`. Any failure, including
-/// an unborn `HEAD`, answers false, so a baseline never hides a path it could
-/// not confirm.
+/// The slash-separated `name` up to the end of the component that holds byte
+/// `end` (the end of a match): `a/<word>/b.md` with the match in the middle
+/// gives `a/<word>`.
+fn name_part(name: &str, end: usize) -> &str {
+    match name[end..].find('/') {
+        Some(offset) => &name[..end + offset],
+        None => name,
+    }
+}
+
+/// The parts of `name` (see [`name_part`]) that hold an occurrence of
+/// `needle` in `haystack`, overlapping occurrences included. `haystack` is
+/// `name` or its ASCII lowercase, so byte offsets agree. Empty only when the
+/// needle does not occur.
+fn occurrence_parts(name: &str, haystack: &str, needle: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if needle.is_empty() {
+        return parts;
+    }
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(needle) {
+        let start = from + offset;
+        let part = name_part(name, start + needle.len());
+        if !parts.iter().any(|known| known == part) {
+            parts.push(part.to_owned());
+        }
+        from = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    parts
+}
+
+/// Whether every part holding a name hit is already in `HEAD`. No parts
+/// means the hit could not be placed, which answers false.
+fn parts_in_head(parts: &[String], cwd: &Path) -> bool {
+    !parts.is_empty() && parts.iter().all(|part| path_in_head(part, cwd))
+}
+
+/// Whether a name hit in `file` (repository-relative) is already in `HEAD`:
+/// every occurrence of `matched` (compared ASCII case-insensitively) lies in
+/// a part of the path, a directory or the file itself, that `HEAD` has. A
+/// name with no occurrence falls back to the whole path. Any Git failure
+/// answers false.
+pub(crate) fn name_hit_in_head(file: &str, matched: &str, cwd: &Path) -> bool {
+    let name = native_exemption_path(file);
+    let parts = occurrence_parts(
+        &name,
+        &name.to_ascii_lowercase(),
+        &matched.to_ascii_lowercase(),
+    );
+    if parts.is_empty() {
+        return path_in_head(file, cwd);
+    }
+    parts_in_head(&parts, cwd)
+}
+
+/// Whether `path` (repository-relative; a file or a directory) exists in
+/// `HEAD`. Any failure, including an unborn `HEAD`, answers false, so a
+/// baseline never hides a path it could not confirm.
 pub(crate) fn path_in_head(path: &str, cwd: &Path) -> bool {
     let Ok(git) = git_program() else {
         return false;
@@ -1593,11 +1669,17 @@ fn scan_targets_inner(
     let mut files: Vec<(ScanTarget, ScanKind)> = Vec::new();
     // File and directory names are matched for every target, including ones
     // whose content is skipped (binaries, lockfiles, exemptions, coverage skips).
-    let mut path_hits: Vec<(String, ScanHit)> = Vec::new();
+    // Each name hit carries the parts of the path that hold its word (a
+    // directory or the file name), which the staged baseline looks up in HEAD.
+    let mut path_hits: Vec<(Vec<String>, ScanHit)> = Vec::new();
     for target in targets {
-        for hit in path_watchlist_hits(&target.name, &target.display, None, matcher, config) {
-            path_hits.push((target.path.clone(), hit));
-        }
+        path_hits.extend(path_watchlist_spans(
+            &target.name,
+            &target.display,
+            None,
+            matcher,
+            config,
+        ));
         match classify_path(&target.path, cwd, config, mode) {
             Eligibility::Scan(kind) => files.push((target, kind)),
             Eligibility::QuietSkip => {}
@@ -1676,9 +1758,12 @@ fn scan_targets_inner(
         });
     }
     // A name already in HEAD is an existing finding, like an unchanged line.
+    // Each hit is judged by the parts of the path that hold its word, so a new
+    // file in a directory whose name is already in HEAD adds no new finding,
+    // while a new file or directory name carrying the word still does.
     let mut found = Vec::with_capacity(path_hits.len() + hits.len());
-    for (path, hit) in path_hits {
-        if baseline_applied && path_in_head(&path, cwd) {
+    for (parts, hit) in path_hits {
+        if baseline_applied && parts_in_head(&parts, cwd) {
             baseline_suppressed_hits += 1;
         } else {
             found.push(hit);

@@ -203,8 +203,10 @@ The name checked is the repository-relative path; for `--path` it is the path be
 working directory, or for a root outside it only the part found below that root, so
 the location you scan from is never matched. A name hit is reported with line number
 `0`, kind `watchlist` and a `source` that starts with `path: ` followed by the watchlist
-label. With `noise.stagedAddedLinesOnly`, a name that already exists in `HEAD` counts as
-an existing finding, like an unchanged line.
+label. With `noise.stagedAddedLinesOnly`, a name hit counts as an existing finding, like
+an unchanged line, when every directory or file name in the path that holds the word
+already exists in `HEAD`: a new file in a directory whose name is already in `HEAD` is
+not a new finding, but a new file or directory name carrying the word is.
 
 `--strict` (or config `allow.disallowBareAllow` + `failOnSkip`) turns on a harder gate: bare
 `doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / symlink /

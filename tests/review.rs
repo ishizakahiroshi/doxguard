@@ -355,3 +355,42 @@ fn a_watchlist_word_in_a_file_name_is_a_finding_without_line_context() {
     assert_eq!(result.findings.len(), 1);
     assert_eq!(result.findings[0].change, "existing");
 }
+
+#[test]
+fn a_new_file_in_a_directory_whose_name_is_in_head_is_an_existing_name_finding() {
+    let tmp = repo();
+    let root = tmp.path();
+    let outside = tempdir().unwrap();
+    let needles = outside.path().join("needles.txt");
+    fs::write(&needles, "SyntheticNeedle\n").unwrap();
+    fs::write(
+        root.join("review-config.json"),
+        serde_json::json!({
+            "watchlists": [{"type": "lines", "path": needles.to_str().unwrap(), "label": "synthetic"}],
+            "structural": {"windowsPath": false, "posixHome": false, "privateIp": false, "email": false}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("SyntheticNeedle")).unwrap();
+    fs::write(root.join("SyntheticNeedle/a.txt"), "clean\n").unwrap();
+    git(root, &["add", "SyntheticNeedle/a.txt"]);
+    git(root, &["commit", "-qm", "fixture"]);
+    fs::write(root.join("SyntheticNeedle/b.txt"), "clean\n").unwrap();
+    git(root, &["add", "SyntheticNeedle/b.txt"]);
+    let result = collect(root);
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].hit.line_number, 0);
+    assert_eq!(result.findings[0].change, "existing");
+    // A file name that carries the word again is new.
+    git(root, &["reset", "-q", "--", "SyntheticNeedle/b.txt"]);
+    fs::write(
+        root.join("SyntheticNeedle/SyntheticNeedle-c.txt"),
+        "clean\n",
+    )
+    .unwrap();
+    git(root, &["add", "SyntheticNeedle/SyntheticNeedle-c.txt"]);
+    let result = collect(root);
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].change, "added");
+}

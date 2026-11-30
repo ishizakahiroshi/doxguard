@@ -205,6 +205,44 @@ fn the_staged_baseline_keeps_new_paths_and_suppresses_paths_already_in_head() {
 }
 
 #[test]
+fn the_staged_baseline_judges_each_name_hit_by_the_part_of_the_path_it_is_in() {
+    let temp = tempdir().unwrap();
+    let cwd = &temp.path().join("repo");
+    repo(
+        cwd,
+        serde_json::json!({"noise": {"stagedAddedLinesOnly": true}}),
+    );
+    write(cwd, &format!("{NEEDLE}/a.md"), b"first\n");
+    git(cwd, &["add", "--all"]);
+    git(cwd, &["commit", "-qm", "existing directory name"]);
+    // A new file in a directory whose name is already in HEAD adds no new name.
+    write(cwd, &format!("{NEEDLE}/b.md"), b"second\n");
+    git(cwd, &["add", "--all"]);
+    let (code, report, _) = scan(cwd, &["--staged"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["baseline_suppressed_hits"], 1, "{report}");
+    // A new file name carrying the word in that directory is still new, and so
+    // is the same word in a directory that is not in HEAD.
+    write(cwd, &format!("{NEEDLE}/{NEEDLE}-c.md"), b"third\n");
+    write(cwd, &format!("other/{NEEDLE}/d.md"), b"fourth\n");
+    git(cwd, &["add", "--all"]);
+    let (code, report, _) = scan(cwd, &["--staged"]);
+    assert_eq!(code, Some(1), "{report}");
+    let mut files: Vec<&str> = path_hits(&report)
+        .iter()
+        .map(|hit| hit["file"].as_str().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2, "{report}");
+    assert!(files[0].ends_with("-c.md"), "{report}");
+    assert!(files[1].ends_with("/d.md"), "{report}");
+    // Only b.md. The word is reported once per path, so the -c.md hit (whose
+    // first occurrence is the directory already in HEAD) is kept because its
+    // file name carries the word again.
+    assert_eq!(report["baseline_suppressed_hits"], 1, "{report}");
+}
+
+#[test]
 fn path_mode_matches_only_below_the_working_directory_or_the_named_root() {
     let temp = tempdir().unwrap();
     // The working directory's own location carries the word; it was not
