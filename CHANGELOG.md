@@ -18,6 +18,9 @@ All notable changes to doxguard are documented here.
 - `watch add --stdin` strips a leading byte order mark, so the first term from a file saved as "UTF-8 with BOM" is added as written and matches. / `watch add --stdin` で入力の先頭の BOM を外し、「UTF-8（BOM 付き）」で保存したファイルの最初の語も、そのまま追加されて一致するようにしました。
 - A Git LFS pointer is reported as a coverage skip in every scan mode and in `review`, instead of being counted as scanned content. With `--strict` or `failOnSkip`, staging an LFS-tracked text file now stops the gate; scan the fetched file with `--path`. / Git LFS のポインタは、どのモードと `review` でも、中身を見たことにせず coverage skip として報告するようにしました。`--strict` か `failOnSkip` では、LFS で追跡したテキストを stage すると止まります。取り出した実体は `--path` で検査できます。
 - With `noise.stagedAddedLinesOnly`, a staged non-UTF-8 file is reported as a coverage skip instead of stopping the whole scan with an error. / `noise.stagedAddedLinesOnly` を使うとき、UTF-8 でない staged のファイルがあっても、走査全体をエラーで止めず、そのファイルを coverage skip として報告するようにしました。
+- `review` classifies added and existing lines with the same hardened diff as the scan baseline, so Git color settings, `GIT_DIFF_OPTS`, `diff.interHunkContext`, binary or `-diff` attributes and glob-like file names no longer change the result. / `review` の「追加・変更行／既存行」の判定に、走査の基準と同じ固めた差分を使い、Git の色設定・`GIT_DIFF_OPTS`・`diff.interHunkContext`・binary や `-diff` の属性・ワイルドカードに見えるファイル名で結果が変わらないようにしました。
+- The HTML review offers the "added or changed lines" filter again (a broken closing tag had removed the option). / HTML review の差分区分で「追加・変更行」を選べるようにしました（閉じタグの誤りで選択肢が消えていました）。
+- `review` also works on file systems without hard links (such as FAT32 and exFAT) by writing the final file directly, still without replacing an existing report. / ハードリンクを使えないファイルシステム（FAT32・exFAT など）でも、最終のファイルを直接書いて `review` を作れるようにしました。既存のレポートを上書きしないのは今までと同じです。
 
 ## [0.3.1] - 2026-11-15
 

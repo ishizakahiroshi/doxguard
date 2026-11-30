@@ -205,6 +205,93 @@ fn alternate_index_is_preserved_and_used_by_cli() {
 }
 
 #[test]
+fn change_classification_ignores_user_diff_settings_and_pathspec_magic() {
+    let tmp = repo();
+    let root = tmp.path();
+    // Colored hunk headers and diff-less attributes must not turn new lines into "existing".
+    git(root, &["config", "color.diff", "always"]);
+    // Merged hunks must not turn the unchanged line between them into "added".
+    git(root, &["config", "diff.interHunkContext", "5"]);
+    fs::write(root.join("gap.txt"), "a=1\nmid=192.168.50.15\nb=1\n").unwrap();
+    fs::write(root.join(".gitattributes"), "*.dat -diff\n").unwrap();
+    fs::write(root.join("colored.txt"), "a=192.168.50.9\n").unwrap();
+    fs::write(root.join("attributes.dat"), "a=192.168.50.10\n").unwrap();
+    // A glob-like name must match only itself, not other staged files.
+    fs::write(root.join("[x]lob.txt"), "keep\nkeep\nkeep\n").unwrap();
+    fs::write(root.join("xlob.txt"), "a=192.168.50.11\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "fixture"]);
+    fs::write(
+        root.join("[x]lob.txt"),
+        "keep\nkeep\nkeep\nb=192.168.50.12\n",
+    )
+    .unwrap();
+    fs::write(root.join("fresh.txt"), "c=192.168.50.13\n").unwrap();
+    fs::write(root.join("fresh.dat"), "c=192.168.50.14\n").unwrap();
+    fs::write(root.join("gap.txt"), "a=2\nmid=192.168.50.15\nb=2\n").unwrap();
+    git(root, &["add", "."]);
+    let result = collect(root);
+    let change = |file: &str| {
+        result
+            .findings
+            .iter()
+            .find(|finding| finding.hit.file == file)
+            .unwrap_or_else(|| panic!("no finding for {file}"))
+            .change
+            .clone()
+    };
+    assert_eq!(change("fresh.txt"), "added");
+    assert_eq!(change("fresh.dat"), "added");
+    assert_eq!(change("[x]lob.txt"), "added");
+    assert_eq!(change("gap.txt"), "existing");
+}
+
+#[test]
+fn change_classification_ignores_git_diff_opts_in_the_cli() {
+    let tmp = repo();
+    let root = tmp.path();
+    ignore(root);
+    fs::write(root.join("fixture.txt"), "a=192.168.50.9\nkeep\nkeep\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "fixture"]);
+    fs::write(
+        root.join("fixture.txt"),
+        "a=192.168.50.9\nkeep\nkeep\nb=192.168.50.10\n",
+    )
+    .unwrap();
+    git(root, &["add", "fixture.txt"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_doxguard"))
+        .current_dir(root)
+        .env_remove("DOXGUARD_CONFIG")
+        .env("GIT_DIFF_OPTS", "-u3")
+        .args(["review", "--staged", "--config", "review-config.json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let reports: Vec<_> = fs::read_dir(root.join(".doxguard/reports"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].matches(r#""change":"existing""#).count(), 1);
+    assert_eq!(reports[0].matches(r#""change":"added""#).count(), 1);
+}
+
+#[test]
+fn change_filter_offers_every_change_class() {
+    let html = review::render(&collect(repo().path())).unwrap();
+    let start = html.find(r#"<select id="change""#).unwrap();
+    let select = &html[start..start + html[start..].find("</select>").unwrap()];
+    let values: Vec<_> = regex::Regex::new(r#"<option value="([^"]*)">"#)
+        .unwrap()
+        .captures_iter(select)
+        .map(|found| found[1].to_owned())
+        .collect();
+    assert_eq!(values, ["", "added", "existing", "unknown"]);
+    assert!(!html.contains("</option "));
+}
+
+#[test]
 fn no_findings_and_unscannable_blob_remain_distinct() {
     let tmp = repo();
     let root = tmp.path();
