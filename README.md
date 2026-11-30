@@ -311,7 +311,7 @@ file or path named exactly `generated`, not the `generated/` subtree.
 Built-in structural checks detect:
 
 - personal Windows absolute-path prefixes
-- POSIX user home paths: `/home/<name>/` or `/Users/<name>/` followed by more path, and a path that ends at the user name where a home directory is written (the value of the `HOME` environment variable as `HOME=` or a quoted `"HOME":` key, the argument of `cd`, or a `cwd` key such as `"cwd": "..."`). `HOME` is matched case-sensitively, so a web route such as `/home/<page>`, also under a key or property spelled `home` (`home: "/home/<page>"`, `location.home = ...`), is not reported.
+- POSIX user home paths: `/home/<name>/` or `/Users/<name>/` followed by more path, and a path that ends at the user name where a home directory is written (the value of the `HOME` environment variable as `HOME=` (also inside quotes or after another `=`, as in `Environment="HOME=..."` or `--env=HOME=...`) or a quoted `"HOME":` key, the argument of `cd`, or a `cwd` key such as `"cwd": "..."`). `HOME` is matched case-sensitively, so a web route such as `/home/<page>`, also under a key or property spelled `home` (`home: "/home/<page>"`, `location.home = ...`), is not reported.
 - RFC1918 private IPv4 addresses
 - email addresses not covered by the public allowlist (image names like `icon@2x.png` are not treated as emails)
 

@@ -95,7 +95,8 @@ impl StructuralPattern {
 ///
 /// `HOME` is the environment variable only: it is matched case-sensitively,
 /// takes `=` (or `:` when the key itself is quoted, as in a JSON env object),
-/// and must start a word in a shell-like position. A route under a key or
+/// and must start a word in a shell-like position, inside a quote or after
+/// another `=` (`Environment="HOME=..."`, `--env=HOME=...`). A route under a key or
 /// property spelled `home` (`home: "/home/<page>"`, `location.home = ...`)
 /// therefore stays quiet.
 fn written_as_a_home(before: &str) -> bool {
@@ -126,7 +127,7 @@ fn written_as_a_home(before: &str) -> bool {
 }
 
 /// `HOME` as the environment variable: `HOME=`, `export HOME=`, `env HOME=`,
-/// or a quoted key (`"HOME": `, `'HOME'=`). Case-sensitive.
+/// `"HOME=`, `--env=HOME=`, or a quoted key (`"HOME": `, `'HOME'=`). Case-sensitive.
 fn home_variable(key: &str, quote: Option<char>, separator: Option<char>) -> bool {
     let Some(rest) = key.strip_suffix("HOME") else {
         return false;
@@ -135,10 +136,12 @@ fn home_variable(key: &str, quote: Option<char>, separator: Option<char>) -> boo
     match quote {
         // A quoted key must be exactly `HOME` between matching quotes.
         Some(quote) => previous == Some(quote),
-        // An unquoted name is a shell or dotenv assignment.
+        // An unquoted name is a shell or dotenv assignment, also when the
+        // assignment itself sits inside quotes or after another '='
+        // (`Environment="HOME=..."`, `- "HOME=..."`, `--env=HOME=...`).
         None => {
             separator == Some('=')
-                && previous.is_none_or(|c| c.is_whitespace() || ";&|(`".contains(c))
+                && previous.is_none_or(|c| c.is_whitespace() || ";&|(`\"'=".contains(c))
         }
     }
 }

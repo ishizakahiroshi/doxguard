@@ -203,3 +203,29 @@ fn posix_home_ending_at_the_user_name_is_not_found_under_a_route_key_named_home(
     let found = hits(only("posixHome"), &body);
     assert_eq!(lines_hit(&found), [1, 2], "{found:?}");
 }
+
+#[test]
+fn posix_home_ending_at_the_user_name_is_found_as_a_home_value_inside_quotes_or_after_equals() {
+    // Built at run time so the source holds no POSIX home path.
+    let home = format!("/{}/synthetic-user", "home");
+    let route = format!("/{}/dashboard", "home");
+    let body = [
+        // Found: HOME= written inside a quoted assignment or after another '='.
+        format!("Environment=\"HOME={home}\""),
+        format!("  - \"HOME={home}\""),
+        format!("ENV [\"HOME={home}\"]"),
+        format!("docker run --env=HOME={home} img"),
+        format!("'HOME={home}'"),
+        format!("docker run -e HOME={home} img"),
+        format!("export HOME='{home}'"),
+        // Not found: names that only end in HOME, or a property named HOME.
+        format!("\"MYHOME={route}\""),
+        format!("'APP_HOME={route}'"),
+        format!("--env=MYHOME={route}"),
+        format!("settings.HOME={route}"),
+        format!("\"home={route}\""),
+    ]
+    .join("\n");
+    let found = hits(only("posixHome"), &body);
+    assert_eq!(lines_hit(&found), [1, 2, 3, 4, 5, 6, 7], "{found:?}");
+}
