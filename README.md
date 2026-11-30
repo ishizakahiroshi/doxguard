@@ -206,7 +206,9 @@ the location you scan from is never matched. A name hit is reported with line nu
 label. With `noise.stagedAddedLinesOnly`, a name hit counts as an existing finding, like
 an unchanged line, when every directory or file name in the path that holds the word
 already exists in `HEAD`: a new file in a directory whose name is already in `HEAD` is
-not a new finding, but a new file or directory name carrying the word is.
+not a new finding, but a new file or directory name carrying the word is. Only
+occurrences that would be a hit on their own count here, so a short word inside a longer
+word (under `noise.shortNeedleMaxLength`) does not make a name new.
 
 `--strict` (or config `allow.disallowBareAllow` + `failOnSkip`) turns on a harder gate: bare
 `doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / symlink /

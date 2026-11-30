@@ -501,7 +501,7 @@ fn path_watchlist_spans(
     matcher
         .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
         .map(|(item, span)| {
-            let parts = occurrence_parts(&name, &haystack, &item.needle);
+            let parts = occurrence_parts(&name, &haystack, &item.needle, matcher, config);
             let hit = ScanHit {
                 blob_oid: blob_oid.map(str::to_owned),
                 file: file.to_owned(),
@@ -530,22 +530,29 @@ fn name_part(name: &str, end: usize) -> &str {
 }
 
 /// The parts of `name` (see [`name_part`]) that hold an occurrence of
-/// `needle` in `haystack`, overlapping occurrences included. `haystack` is
-/// `name` or its ASCII lowercase, so byte offsets agree. Empty only when the
-/// needle does not occur.
-fn occurrence_parts(name: &str, haystack: &str, needle: &str) -> Vec<String> {
+/// `needle` in `haystack` that the matcher counts, overlapping occurrences
+/// included: the same needles (`allow.names` applied) and the same short
+/// needle boundary as the hit itself, so a word inside a longer word does not
+/// add a part. `haystack` is `name` or its ASCII lowercase, so byte offsets
+/// agree. Empty only when no counted occurrence exists.
+fn occurrence_parts(
+    name: &str,
+    haystack: &str,
+    needle: &str,
+    matcher: &WatchlistMatcher,
+    config: &Config,
+) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
-    if needle.is_empty() {
-        return parts;
-    }
-    let mut from = 0;
-    while let Some(offset) = haystack[from..].find(needle) {
-        let start = from + offset;
-        let part = name_part(name, start + needle.len());
+    for (item, span) in
+        matcher.occurrences_with_boundary(haystack, config.noise.short_needle_max_length)
+    {
+        if item.needle != needle {
+            continue;
+        }
+        let part = name_part(name, span.end);
         if !parts.iter().any(|known| known == part) {
             parts.push(part.to_owned());
         }
-        from = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
     }
     parts
 }
@@ -557,17 +564,26 @@ fn parts_in_head(parts: &[String], cwd: &Path) -> bool {
 }
 
 /// Whether a name hit in `file` (repository-relative) is already in `HEAD`:
-/// every occurrence of `matched` (compared ASCII case-insensitively) lies in
-/// a part of the path, a directory or the file itself, that `HEAD` has. A
-/// name with no occurrence falls back to the whole path. Any Git failure
-/// answers false.
-pub(crate) fn name_hit_in_head(file: &str, matched: &str, cwd: &Path) -> bool {
+/// every occurrence of `matched` that the matcher counts (same case rule,
+/// needles and short needle boundary as the scan) lies in a part of the path,
+/// a directory or the file itself, that `HEAD` has. A name with no counted
+/// occurrence falls back to the whole path. Any Git failure answers false.
+pub(crate) fn name_hit_in_head(
+    file: &str,
+    matched: &str,
+    matcher: &WatchlistMatcher,
+    config: &Config,
+    cwd: &Path,
+) -> bool {
     let name = native_exemption_path(file);
-    let parts = occurrence_parts(
-        &name,
-        &name.to_ascii_lowercase(),
-        &matched.to_ascii_lowercase(),
-    );
+    let case_insensitive = config.noise.ascii_case_insensitive;
+    let haystack = if case_insensitive {
+        name.to_ascii_lowercase()
+    } else {
+        name.clone()
+    };
+    let needle = crate::watchlist::normalize_needle(matched, case_insensitive);
+    let parts = occurrence_parts(&name, &haystack, &needle, matcher, config);
     if parts.is_empty() {
         return path_in_head(file, cwd);
     }

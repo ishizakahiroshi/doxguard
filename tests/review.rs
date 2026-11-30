@@ -394,3 +394,39 @@ fn a_new_file_in_a_directory_whose_name_is_in_head_is_an_existing_name_finding()
     assert_eq!(result.findings.len(), 1);
     assert_eq!(result.findings[0].change, "added");
 }
+
+#[test]
+fn a_name_finding_is_placed_only_by_occurrences_the_matcher_counts() {
+    let tmp = repo();
+    let root = tmp.path();
+    let outside = tempdir().unwrap();
+    let needles = outside.path().join("needles.txt");
+    fs::write(&needles, "SyntheticNeedle\n").unwrap();
+    // Case-sensitive, with the short needle boundary.
+    fs::write(
+        root.join("review-config.json"),
+        serde_json::json!({
+            "watchlists": [{"type": "lines", "path": needles.to_str().unwrap(), "label": "synthetic"}],
+            "structural": {"windowsPath": false, "posixHome": false, "privateIp": false, "email": false},
+            "noise": {"shortNeedleMaxLength": 20}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("SyntheticNeedle")).unwrap();
+    fs::write(root.join("SyntheticNeedle/a.txt"), "clean\n").unwrap();
+    git(root, &["add", "SyntheticNeedle/a.txt"]);
+    git(root, &["commit", "-qm", "fixture"]);
+    // Neither file name holds a counted occurrence: one has the word inside a
+    // longer word, the other in a different case.
+    for name in ["xSyntheticNeedley.txt", "syntheticneedle-c.txt"] {
+        let path = format!("SyntheticNeedle/{name}");
+        fs::write(root.join(&path), "clean\n").unwrap();
+        git(root, &["add", &path]);
+        let result = collect(root);
+        assert_eq!(result.findings.len(), 1, "{name}");
+        assert_eq!(result.findings[0].hit.line_number, 0, "{name}");
+        assert_eq!(result.findings[0].change, "existing", "{name}");
+        git(root, &["reset", "-q", "--", &path]);
+    }
+}

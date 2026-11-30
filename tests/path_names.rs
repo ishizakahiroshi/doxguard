@@ -243,6 +243,42 @@ fn the_staged_baseline_judges_each_name_hit_by_the_part_of_the_path_it_is_in() {
 }
 
 #[test]
+fn the_staged_baseline_ignores_a_short_word_inside_a_longer_word_when_placing_a_name_hit() {
+    let temp = tempdir().unwrap();
+    let cwd = &temp.path().join("repo");
+    repo(
+        cwd,
+        serde_json::json!({"noise": {
+            "stagedAddedLinesOnly": true,
+            "asciiCaseInsensitive": true,
+            "shortNeedleMaxLength": 20
+        }}),
+    );
+    write(cwd, &format!("{NEEDLE}/a.md"), b"first\n");
+    git(cwd, &["add", "--all"]);
+    git(cwd, &["commit", "-qm", "existing directory name"]);
+    // The file name holds the word only inside a longer word, which the
+    // short needle boundary does not count, so the only counted occurrence is
+    // the directory already in HEAD.
+    write(cwd, &format!("{NEEDLE}/x{NEEDLE}y.md"), b"second\n");
+    git(cwd, &["add", "--all"]);
+    let (code, report, _) = scan(cwd, &["--staged"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["baseline_suppressed_hits"], 1, "{report}");
+    // A counted occurrence in the new file name is still new.
+    write(cwd, &format!("{NEEDLE}/{NEEDLE}_c.md"), b"third\n");
+    git(cwd, &["add", "--all"]);
+    let (code, report, _) = scan(cwd, &["--staged"]);
+    assert_eq!(code, Some(1), "{report}");
+    let hits = path_hits(&report);
+    assert_eq!(hits.len(), 1, "{report}");
+    assert!(
+        hits[0]["file"].as_str().unwrap().ends_with("_c.md"),
+        "{report}"
+    );
+}
+
+#[test]
 fn path_mode_matches_only_below_the_working_directory_or_the_named_root() {
     let temp = tempdir().unwrap();
     // The working directory's own location carries the word; it was not

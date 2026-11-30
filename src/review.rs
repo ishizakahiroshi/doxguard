@@ -220,7 +220,13 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
             // it is new unless the part of the path holding the word (a
             // directory or the file name) is already in HEAD.
             if hit.line_number == 0 {
-                let change = if scan::name_hit_in_head(&hit.file, &hit.matched, cwd) {
+                let change = if scan::name_hit_in_head(
+                    &hit.file,
+                    &hit.matched,
+                    &words.matcher,
+                    &loaded.config,
+                    cwd,
+                ) {
                     "existing"
                 } else {
                     "added"
