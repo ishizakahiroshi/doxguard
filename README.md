@@ -421,8 +421,8 @@ MIT © Hiroshi Ishizaka (ishizakahiroshi)
 - CI and generated workflows use Node.js 24 LTS. Rust MSRV remains 1.85.
   Release jobs consume one resolved tag commit and require Validate for that SHA.
   New canonical releases include SOURCE_COMMIT.txt in the checksum manifest.
-  npm-only recovery of legacy archives remains supported, with unverified source
-  provenance explicitly warned when that marker is unavailable.
+  Releases without SOURCE_COMMIT.txt (v0.1.0) cannot be recovered with npm_only;
+  the recovery job stops when the marker is missing.
   npm publishing runs in the `release` environment: only `v*` tag refs may use it,
   and each run waits for maintainer approval. Dispatch npm-only recovery on the tag ref.
 - See [SECURITY.md](SECURITY.md) before reporting a possible vulnerability.

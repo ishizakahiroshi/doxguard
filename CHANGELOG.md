@@ -21,6 +21,9 @@ All notable changes to doxguard are documented here.
 - `review` classifies added and existing lines with the same hardened diff as the scan baseline, so Git color settings, `GIT_DIFF_OPTS`, `diff.interHunkContext`, binary or `-diff` attributes and glob-like file names no longer change the result. / `review` の「追加・変更行／既存行」の判定に、走査の基準と同じ固めた差分を使い、Git の色設定・`GIT_DIFF_OPTS`・`diff.interHunkContext`・binary や `-diff` の属性・ワイルドカードに見えるファイル名で結果が変わらないようにしました。
 - The HTML review offers the "added or changed lines" filter again (a broken closing tag had removed the option). / HTML review の差分区分で「追加・変更行」を選べるようにしました（閉じタグの誤りで選択肢が消えていました）。
 - `review` also works on file systems without hard links (such as FAT32 and exFAT) by writing the final file directly, still without replacing an existing report. / ハードリンクを使えないファイルシステム（FAT32・exFAT など）でも、最終のファイルを直接書いて `review` を作れるようにしました。既存のレポートを上書きしないのは今までと同じです。
+- The Linux and macOS `.tar.gz` archives on GitHub Releases keep the executable bit on `doxguard`, so the extracted binary runs without `chmod`. / GitHub Release の Linux・macOS 用 `.tar.gz` で、`doxguard` に実行の権限が付いたまま入るようにしました。展開してすぐ実行できます。
+- The release gate looks up Validate runs by the release commit, so npm-only recovery of an older tag is no longer stopped because the run fell outside the most recent 50 runs, and a stop now names the commit and the run result. / release のゲートで、Validate の run を release の commit で絞って探すようにしました。古いタグの npm だけの再公開が、直近 50 件の外に出たという理由で止まらなくなり、止まるときは commit と run の結果を表示します。
+- README no longer says that releases without `SOURCE_COMMIT.txt` (v0.1.0) can be recovered with npm_only; the workflow has always stopped on them. / README から、`SOURCE_COMMIT.txt` の無い release（v0.1.0）を npm_only で再公開できるという記述を外しました。workflow はその場合に止まります。
 
 ## [0.3.1] - 2026-11-15
 

@@ -47,9 +47,14 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.commit }}
         run: |
           set -euo pipefail
-          conclusion=$(gh run list --workflow Validate --limit 50 --json headSha,conclusion \
-            --jq ".[] | select(.headSha == \"$SOURCE_SHA\") | .conclusion" | head -n 1)
-          test "$conclusion" = success
+          # Filter by commit on the API side so older tags are not pushed out of a
+          # fixed window of recent runs. The newest run for this commit decides.
+          conclusion=$(gh run list --workflow Validate --commit "$SOURCE_SHA" --limit 20 \
+            --json conclusion --jq '.[0].conclusion // ""')
+          if [[ "$conclusion" != success ]]; then
+            echo "::error::The newest Validate run for $SOURCE_SHA is not green (conclusion: ${conclusion:-no run found or still running})"
+            exit 1
+          fi
 
   preflight:
     name: Release preflight
@@ -200,6 +205,8 @@ jobs:
             if [[ -f "$dir/doxguard.exe" ]]; then
               (cd "$dir" && zip -q "../../release/doxguard-${slug}.zip" doxguard.exe)
             else
+              # download-artifact does not keep file modes; restore the executable bit.
+              chmod 755 "$dir/doxguard"
               tar -C "$dir" -czf "release/doxguard-${slug}.tar.gz" doxguard
             fi
           done

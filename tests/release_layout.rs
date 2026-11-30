@@ -403,3 +403,56 @@ fn attestation_subjects_match_the_downloaded_artifact_layout() {
         "single-level subject glob"
     );
 }
+
+fn job_between(workflow: &str, job: &str, next_job: &str) -> String {
+    workflow
+        .split_once(&format!("\n  {job}:\n"))
+        .unwrap_or_else(|| panic!("{job} job must exist"))
+        .1
+        .split_once(&format!("\n  {next_job}:\n"))
+        .unwrap_or_else(|| panic!("{next_job} job must follow {job}"))
+        .0
+        .to_owned()
+}
+
+#[test]
+fn github_release_archives_restore_the_executable_bit_before_tar() {
+    // upload-artifact does not keep file modes, so the chmod in the build job is lost by the
+    // time the github-release job packs the tarballs.
+    let job = job_between(&release_workflow(), "github-release", "npm-publish");
+    let chmod = job
+        .find("chmod 755 \"$dir/doxguard\"")
+        .expect("github-release must restore the executable bit");
+    let tar = job
+        .find("tar -C \"$dir\" -czf")
+        .expect("github-release must pack the unix archives");
+    assert!(chmod < tar, "chmod must run before tar");
+}
+
+#[test]
+fn validate_gate_filters_runs_by_the_resolved_commit_and_explains_a_miss() {
+    let job = job_between(&release_workflow(), "resolve-source", "preflight");
+    assert!(
+        job.contains("gh run list --workflow Validate --commit \"$SOURCE_SHA\""),
+        "the Validate lookup must filter by the resolved commit on the API side"
+    );
+    assert!(
+        !job.contains("--limit 50"),
+        "a fixed window of recent runs drops older tags"
+    );
+    assert!(
+        job.contains("::error::"),
+        "a missing green Validate run must say why the release stopped"
+    );
+}
+
+#[test]
+fn readme_does_not_promise_npm_only_recovery_without_source_commit_marker() {
+    // The npm-publish job requires canonical/SOURCE_COMMIT.txt and has no legacy branch.
+    let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(npm_publish_job().contains("test -f canonical/SOURCE_COMMIT.txt"));
+    assert!(!readme.contains("legacy archives remains supported"));
+    assert!(readme.contains("cannot be recovered with npm_only"));
+}
