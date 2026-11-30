@@ -225,6 +225,8 @@ coverage skips under strict/`failOnSkip`), and `2` means usage or configuration 
 ## Configuration
 
 `doxguard.config.json` supports line lists and CSV columns. Numeric CSV columns are 1-based.
+The first CSV row is always read as the header and never becomes a watchlist term, even when
+the column is selected by number; give header-less CSV files a header row.
 
 ```json
 {

@@ -24,6 +24,7 @@ All notable changes to doxguard are documented here.
 - The Linux and macOS `.tar.gz` archives on GitHub Releases keep the executable bit on `doxguard`, so the extracted binary runs without `chmod`. / GitHub Release の Linux・macOS 用 `.tar.gz` で、`doxguard` に実行の権限が付いたまま入るようにしました。展開してすぐ実行できます。
 - The release gate looks up Validate runs by the release commit, so npm-only recovery of an older tag is no longer stopped because the run fell outside the most recent 50 runs, and a stop now names the commit and the run result. / release のゲートで、Validate の run を release の commit で絞って探すようにしました。古いタグの npm だけの再公開が、直近 50 件の外に出たという理由で止まらなくなり、止まるときは commit と run の結果を表示します。
 - README no longer says that releases without `SOURCE_COMMIT.txt` (v0.1.0) can be recovered with npm_only; the workflow has always stopped on them. / README から、`SOURCE_COMMIT.txt` の無い release（v0.1.0）を npm_only で再公開できるという記述を外しました。workflow はその場合に止まります。
+- README states that the first row of a CSV watchlist is always read as the header, even when the column is selected by number. / README に、CSV の監視語リストの 1 行目は列番号で指定したときも見出しとして読み、監視語にならないことを書きました。
 
 ## [0.3.1] - 2026-11-15
 
