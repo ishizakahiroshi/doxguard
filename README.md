@@ -175,9 +175,10 @@ Exactly one mode is required:
 - `--path` / `--path-from`: literal files or recursively scanned directories, including
   files outside git. Repeat `--path` or combine it with a UTF-8 path list (one literal
   path per line). Empty lists and missing paths return exit 2. Directory links and
-  Windows junctions are never followed; they count as coverage skips. Path mode uses
-  configured `exemptPaths` and binary-extension exclusions, but does not inherit the
-  built-in repository exemptions for tests, config, lockfiles, and local docs.
+  Windows junctions are never followed; they count as coverage skips. Path mode applies
+  configured `exemptPaths` the same way as the other modes (structural checks skipped,
+  watchlist matching still runs) and uses binary-extension exclusions, but does not
+  inherit the built-in repository exemptions for tests, config, lockfiles, and local docs.
   Relative configured exemptions are interpreted from the working directory.
   Findings and skip warnings name each file as it was passed, plus the part found
   by walking a directory; the working directory's absolute path is not added.

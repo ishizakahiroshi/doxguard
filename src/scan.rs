@@ -483,29 +483,16 @@ pub fn first_root_through_linked_ancestor(roots: &[PathBuf], cwd: &Path) -> Opti
 /// Each target is checked at the cwd-joined path, but reported as the user spelled
 /// it plus the part found by walking a directory, so a report never adds the cwd
 /// (often the home directory) that the command did not name.
-pub fn files_from_paths(roots: &[PathBuf], cwd: &Path, config: &Config) -> Result<Vec<ScanTarget>> {
-    fn visit(
-        path: &Path,
-        display: &Path,
-        cwd: &Path,
-        config: &Config,
-        files: &mut HashMap<PathBuf, PathBuf>,
-    ) -> Result<()> {
-        let native = path.to_str().context("scan path was not UTF-8")?;
+/// Configured `exemptPaths` are not pruned here: path mode still reads them for
+/// the watchlist, the same as every other mode.
+pub fn files_from_paths(roots: &[PathBuf], cwd: &Path) -> Result<Vec<ScanTarget>> {
+    fn visit(path: &Path, display: &Path, files: &mut HashMap<PathBuf, PathBuf>) -> Result<()> {
+        path.to_str().context("scan path was not UTF-8")?;
         let meta = fs::symlink_metadata(path).context("cannot inspect requested scan path")?;
-        if configured_path_exempt(native, cwd, config) {
-            return Ok(());
-        }
         if meta.is_dir() && !is_link(&meta) {
             for entry in fs::read_dir(path).context("cannot enumerate scan directory")? {
                 let entry = entry.context("cannot read scan directory entry")?;
-                visit(
-                    &entry.path(),
-                    &display.join(entry.file_name()),
-                    cwd,
-                    config,
-                    files,
-                )?;
+                visit(&entry.path(), &display.join(entry.file_name()), files)?;
             }
         } else {
             // The same file named twice keeps the first spelling.
@@ -525,7 +512,7 @@ pub fn files_from_paths(roots: &[PathBuf], cwd: &Path, config: &Config) -> Resul
         }
         // Keep native path semantics: collapsing a symlink/.. changes its target.
         let path = cwd.join(root);
-        visit(&path, root, cwd, config, &mut files)?;
+        visit(&path, root, &mut files)?;
     }
     let utf8 = |path: PathBuf| {
         path.into_os_string()
@@ -827,11 +814,9 @@ pub fn path_is_exempt(path: &str, exempt: &str) -> bool {
 }
 
 fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eligibility {
-    if mode == ScanMode::Paths && configured_path_exempt(path, cwd, config) {
-        return Eligibility::QuietSkip;
-    }
-    // Only the built-in exemptions skip a file outright. Explicit `exemptPaths`
-    // fall through to the WatchlistOnly kind below.
+    // Only the built-in exemptions skip a file outright, and path mode does not
+    // use them. Explicit `exemptPaths` fall through to the WatchlistOnly kind
+    // below in every mode.
     if mode != ScanMode::Paths
         && config
             .default_exempt_paths()
@@ -884,7 +869,11 @@ fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eli
     // identity must not hide in an "exempt" file); lockfiles keep structural
     // matching (private hosts / paths / IPs) but drop noisy watchlist matching.
     let kind = if mode == ScanMode::Paths {
-        ScanKind::Full
+        if configured_path_exempt(path, cwd, config) {
+            ScanKind::WatchlistOnly
+        } else {
+            ScanKind::Full
+        }
     } else if config
         .all_exempt_paths()
         .any(|exempt| path_is_exempt(&normalized, exempt))

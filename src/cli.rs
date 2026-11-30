@@ -583,7 +583,7 @@ fn run_scan(args: &ScanArgs) -> Result<u8> {
                     "NOTE: read an explicit --path through a linked directory; links in parent directories are followed (pass --show-paths to see where)".to_owned()
                 });
             }
-            scan::files_from_paths(&roots, &cwd, &loaded.config)?
+            scan::files_from_paths(&roots, &cwd)?
         } else {
             let paths = if let Some(list) = &args.files_from_list {
                 scan::files_from_list(list, &cwd, &scan_root)?
