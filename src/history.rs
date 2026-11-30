@@ -13,6 +13,8 @@ const HISTORY_SECONDS: u64 = 120;
 const TOTAL_IO_LIMIT: u64 = 256 * 1024 * 1024;
 /// History blobs are still read whole, so `maxFileSize` cannot raise this.
 const HISTORY_BLOB_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Stand-in name for a reachable blob that no tree names.
+const UNNAMED_BLOB: &str = "__history_unnamed_blob__";
 
 fn git_bytes(
     cwd: &Path,
@@ -286,12 +288,8 @@ pub fn scan_history(
         }
     }
     for oid in blobs.keys().filter(|oid| !named.contains(*oid)) {
-        targets.insert((
-            "__history_unnamed_blob__".to_owned(),
-            oid.clone(),
-            "100644".to_owned(),
-        ));
-        path_bytes += "__history_unnamed_blob__".len();
+        targets.insert((UNNAMED_BLOB.to_owned(), oid.clone(), "100644".to_owned()));
+        path_bytes += UNNAMED_BLOB.len();
         if path_bytes > OUTPUT_LIMIT as usize {
             bail!("history target names exceed 32 MiB");
         }
@@ -303,6 +301,20 @@ pub fn scan_history(
     let mut targets: Vec<_> = targets.into_iter().collect();
     targets.sort();
     let mut hits = Vec::new();
+    // Each distinct name once, with the first blob found under it, whatever the
+    // entry is (file, link or gitlink): the name itself is in the history.
+    let mut names = HashSet::new();
+    for (path, oid, _) in &targets {
+        if path == UNNAMED_BLOB || !names.insert(path.as_str()) {
+            continue;
+        }
+        for hit in path_watchlist_hits(path, path, Some(oid), matcher, config) {
+            if hits.len() >= HIT_LIMIT {
+                bail!("history exceeds 100000 findings");
+            }
+            hits.push(hit);
+        }
+    }
     let mut scanned = 0;
     let mut coverage_skips = 0;
     let mut blob_bytes = 0u64;

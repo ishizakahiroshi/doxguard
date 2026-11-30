@@ -195,6 +195,17 @@ URL or started at `/` is hidden in a relative file name too.
 A name you write on the command line is reported as written (for example,
 running `--path <name>` from inside your home folder reports that folder name).
 
+File and directory names are checked against the watchlist too, in every mode, so a
+private name in a path blocks even when the file's content is clean (or is never read,
+such as a binary or an exempt file). Only the watchlist applies to names, with
+`allow.names` and `noise.shortNeedleMaxLength` as for content; inline directives do not.
+The name checked is the repository-relative path; for `--path` it is the path below the
+working directory, or for a root outside it only the part found below that root, so
+the location you scan from is never matched. A name hit is reported with line number
+`0`, kind `watchlist` and a `source` that starts with `path: ` followed by the watchlist
+label. With `noise.stagedAddedLinesOnly`, a name that already exists in `HEAD` counts as
+an existing finding, like an unchanged line.
+
 `--strict` (or config `allow.disallowBareAllow` + `failOnSkip`) turns on a harder gate: bare
 `doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / symlink /
 Git LFS pointer) fail when combined with `--block`. Prefer `--strict` in CI.

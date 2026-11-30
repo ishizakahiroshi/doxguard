@@ -436,20 +436,113 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 }
 
 /// One file to scan. `path` is what every file-system check and exemption uses;
-/// `display` is the name reports show. They differ only for `--path` targets.
+/// `display` is the name reports show. `name` is the part of the path that is
+/// matched against the watchlist: the repository-relative path, or for `--path`
+/// targets the part below the working directory (or below a named root outside
+/// it), never a location the scan did not name. They differ only for `--path`
+/// targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanTarget {
     pub path: String,
     pub display: String,
+    pub name: String,
 }
 
 impl From<String> for ScanTarget {
     fn from(path: String) -> Self {
         Self {
             display: path.clone(),
+            name: path.clone(),
             path,
         }
     }
+}
+
+/// Source prefix of a watchlist hit found in a file or directory name. Such a
+/// hit has line number 0.
+pub const PATH_SOURCE_PREFIX: &str = "path: ";
+
+/// Watchlist hits in a target's `name`, reported at line 0. Inline directives
+/// do not apply (a path has no line to carry one); `allow.names` and the short
+/// needle boundary apply exactly as they do to content.
+fn path_watchlist_hits(
+    name: &str,
+    file: &str,
+    blob_oid: Option<&str>,
+    matcher: &WatchlistMatcher,
+    config: &Config,
+) -> Vec<ScanHit> {
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let name = native_exemption_path(name);
+    let haystack = if config.noise.ascii_case_insensitive {
+        name.to_ascii_lowercase()
+    } else {
+        name.clone()
+    };
+    matcher
+        .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
+        .map(|(item, span)| ScanHit {
+            blob_oid: blob_oid.map(str::to_owned),
+            file: file.to_owned(),
+            line_number: 0,
+            matched: name[span].to_owned(),
+            variable: None,
+            source: format!("{PATH_SOURCE_PREFIX}{}", item.source),
+            kind: HitKind::Watchlist,
+            suggestion:
+                "Rename the file or directory so its path does not contain the watchlist-derived value"
+                    .to_owned(),
+        })
+        .collect()
+}
+
+/// Whether `path` (repository-relative) exists in `HEAD`. Any failure, including
+/// an unborn `HEAD`, answers false, so a baseline never hides a path it could
+/// not confirm.
+pub(crate) fn path_in_head(path: &str, cwd: &Path) -> bool {
+    let Ok(git) = git_program() else {
+        return false;
+    };
+    Command::new(git)
+        .current_dir(cwd)
+        .args([
+            "--no-replace-objects",
+            "cat-file",
+            "-e",
+            &format!("HEAD:{path}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The part of a `--path` root matched against the watchlist: the root itself
+/// when it stays below the working directory, otherwise nothing (only what is
+/// found by walking below it).
+fn path_mode_name(root: &Path, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+    let relative = if root.is_absolute() {
+        root.strip_prefix(cwd).ok()
+    } else {
+        Some(root)
+    };
+    relative
+        .filter(|relative| {
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        })
+        .map(|relative| {
+            relative
+                .components()
+                .filter(|part| matches!(part, Component::Normal(_)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Explicit `--path` roots are read through any linked parent directory. Return the
@@ -486,19 +579,29 @@ pub fn first_root_through_linked_ancestor(roots: &[PathBuf], cwd: &Path) -> Opti
 /// Configured `exemptPaths` are not pruned here: path mode still reads them for
 /// the watchlist, the same as every other mode.
 pub fn files_from_paths(roots: &[PathBuf], cwd: &Path) -> Result<Vec<ScanTarget>> {
-    fn visit(path: &Path, display: &Path, files: &mut HashMap<PathBuf, PathBuf>) -> Result<()> {
+    fn visit(
+        path: &Path,
+        display: &Path,
+        name: &Path,
+        files: &mut HashMap<PathBuf, (PathBuf, PathBuf)>,
+    ) -> Result<()> {
         path.to_str().context("scan path was not UTF-8")?;
         let meta = fs::symlink_metadata(path).context("cannot inspect requested scan path")?;
         if meta.is_dir() && !is_link(&meta) {
             for entry in fs::read_dir(path).context("cannot enumerate scan directory")? {
                 let entry = entry.context("cannot read scan directory entry")?;
-                visit(&entry.path(), &display.join(entry.file_name()), files)?;
+                visit(
+                    &entry.path(),
+                    &display.join(entry.file_name()),
+                    &name.join(entry.file_name()),
+                    files,
+                )?;
             }
         } else {
             // The same file named twice keeps the first spelling.
             files
                 .entry(path.to_path_buf())
-                .or_insert_with(|| display.to_path_buf());
+                .or_insert_with(|| (display.to_path_buf(), name.to_path_buf()));
         }
         Ok(())
     }
@@ -512,7 +615,7 @@ pub fn files_from_paths(roots: &[PathBuf], cwd: &Path) -> Result<Vec<ScanTarget>
         }
         // Keep native path semantics: collapsing a symlink/.. changes its target.
         let path = cwd.join(root);
-        visit(&path, root, &mut files)?;
+        visit(&path, root, &path_mode_name(root, cwd), &mut files)?;
     }
     let utf8 = |path: PathBuf| {
         path.into_os_string()
@@ -521,10 +624,11 @@ pub fn files_from_paths(roots: &[PathBuf], cwd: &Path) -> Result<Vec<ScanTarget>
     };
     let mut files: Vec<_> = files
         .into_iter()
-        .map(|(path, display)| {
+        .map(|(path, (display, name))| {
             Ok(ScanTarget {
                 path: utf8(path)?,
                 display: utf8(display)?,
+                name: utf8(name)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1487,7 +1591,13 @@ fn scan_targets_inner(
     let mut warnings = warnings;
     let mut coverage_skips = 0usize;
     let mut files: Vec<(ScanTarget, ScanKind)> = Vec::new();
+    // File and directory names are matched for every target, including ones
+    // whose content is skipped (binaries, lockfiles, exemptions, coverage skips).
+    let mut path_hits: Vec<(String, ScanHit)> = Vec::new();
     for target in targets {
+        for hit in path_watchlist_hits(&target.name, &target.display, None, matcher, config) {
+            path_hits.push((target.path.clone(), hit));
+        }
         match classify_path(&target.path, cwd, config, mode) {
             Eligibility::Scan(kind) => files.push((target, kind)),
             Eligibility::QuietSkip => {}
@@ -1565,6 +1675,17 @@ fn scan_targets_inner(
             keep
         });
     }
+    // A name already in HEAD is an existing finding, like an unchanged line.
+    let mut found = Vec::with_capacity(path_hits.len() + hits.len());
+    for (path, hit) in path_hits {
+        if baseline_applied && path_in_head(&path, cwd) {
+            baseline_suppressed_hits += 1;
+        } else {
+            found.push(hit);
+        }
+    }
+    found.append(&mut hits);
+    let hits = found;
     Ok(ScanResult {
         watchlist_statistics: matcher.statistics().clone(),
         baseline_applied,

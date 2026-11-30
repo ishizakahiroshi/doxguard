@@ -4,6 +4,10 @@ All notable changes to doxguard are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- File and directory names are matched against the watchlist in every scan mode and in `review`, so a private name in a path blocks the gate even when the content is clean or is never read (binaries, exempt files). A name hit has line number `0` and a `source` starting with `path: `; JSON consumers must accept line `0`. `allow.names` and `noise.shortNeedleMaxLength` apply; with `noise.stagedAddedLinesOnly`, a name already in `HEAD` is suppressed as an existing finding. / ファイル名・フォルダ名も、すべてのモードと `review` で監視語と照合するようにしました。本文に問題が無くても、また本文を読まないファイル（バイナリ・免除したファイル）でも、パスに私的な名前があれば止まります。名前での検出は行番号 `0`、`source` は `path: ` で始まります。JSON を読む道具は行 `0` を受け付ける必要があります。`allow.names` と `noise.shortNeedleMaxLength` を当て、`noise.stagedAddedLinesOnly` のときは `HEAD` に既にある名前を既存の検出として除きます。
+
 ### Changed
 
 - npm publishing runs in the `release` environment, which accepts only `v*` tags and waits for maintainer approval. npm-only recovery is dispatched on the tag ref. / npm への公開は `release` 環境で動き、`v*` のタグだけを受け付け、保守者の承認を待つようにしました。npm だけの再公開は、そのタグを指定して起動します。

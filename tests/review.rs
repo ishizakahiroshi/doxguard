@@ -324,3 +324,34 @@ fn output_refuses_windows_junctions() {
     assert!(review::destination(tmp.path()).is_err());
     assert!(!outside.path().join("reports").exists());
 }
+
+#[test]
+fn a_watchlist_word_in_a_file_name_is_a_finding_without_line_context() {
+    let tmp = repo();
+    let root = tmp.path();
+    let outside = tempdir().unwrap();
+    let needles = outside.path().join("needles.txt");
+    fs::write(&needles, "SyntheticNeedle\n").unwrap();
+    fs::write(
+        root.join("review-config.json"),
+        serde_json::json!({
+            "watchlists": [{"type": "lines", "path": needles.to_str().unwrap(), "label": "synthetic"}],
+            "structural": {"windowsPath": false, "posixHome": false, "privateIp": false, "email": false}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("SyntheticNeedle.txt"), "clean\nlines\n").unwrap();
+    git(root, &["add", "SyntheticNeedle.txt"]);
+    let result = collect(root);
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].hit.line_number, 0);
+    assert_eq!(result.findings[0].change, "added");
+    assert!(result.findings[0].context.is_empty());
+    git(root, &["commit", "-qm", "fixture"]);
+    fs::write(root.join("SyntheticNeedle.txt"), "clean\nlines\nmore\n").unwrap();
+    git(root, &["add", "SyntheticNeedle.txt"]);
+    let result = collect(root);
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].change, "existing");
+}

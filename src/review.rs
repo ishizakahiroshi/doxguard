@@ -216,6 +216,20 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
         .hits
         .into_iter()
         .map(|hit| {
+            // A hit in the file or directory name (line 0) has no line context;
+            // it is new when the name is not in HEAD.
+            if hit.line_number == 0 {
+                let change = if scan::path_in_head(&hit.file, cwd) {
+                    "existing"
+                } else {
+                    "added"
+                };
+                return Finding {
+                    hit,
+                    change: change.to_owned(),
+                    context: String::new(),
+                };
+            }
             let change = match ranges.get(&hit.file).and_then(Option::as_ref) {
                 Some(ranges) if ranges.iter().any(|r| r.contains(&hit.line_number)) => "added",
                 Some(_) => "existing",
