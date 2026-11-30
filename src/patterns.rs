@@ -9,6 +9,7 @@ enum AllowRule {
     Domain,
     Ipv4,
     PrivateRepo,
+    PosixHome,
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +46,7 @@ impl StructuralPattern {
                         .any(|allowed| allowed.eq_ignore_ascii_case(repo))
                 })
             }
-            None => false,
+            Some(AllowRule::PosixHome) | None => false,
         }
     }
 
@@ -75,9 +76,53 @@ impl StructuralPattern {
                     && line[span.end + 1..].starts_with(|c: char| c.is_ascii_alphanumeric());
                 trailing_domain || !is_density_image_name(&line[span.clone()])
             }
+            // `/home/<name>/...` always counts. A path that ends at the user name
+            // counts only where a home directory is written (the value of HOME,
+            // the argument of cd, a cwd key), so web routes such as
+            // `/home/<page>` stay quiet.
+            Some(AllowRule::PosixHome) => {
+                line[span.clone()].ends_with('/') || written_as_a_home(&line[..span.start])
+            }
             _ => true,
         }
     }
+}
+
+/// Whether the text before a home path that ends at the user name places it
+/// where a home directory is written: `HOME=<path>`, `cd <path>`, or a `cwd`
+/// key (`"cwd": "<path>"`, `cwd: <path>`, `cwd=<path>`). An opening quote
+/// before the path is allowed.
+fn written_as_a_home(before: &str) -> bool {
+    let unquoted = before.strip_suffix(['"', '\'']).unwrap_or(before);
+    let trimmed = unquoted.trim_end_matches([' ', '\t']);
+    // `cd` as a command word followed by at least one blank.
+    if trimmed.len() < unquoted.len() {
+        if let Some(rest) = trimmed.strip_suffix("cd") {
+            if rest
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || ";&|(`$".contains(c))
+            {
+                return true;
+            }
+        }
+    }
+    let Some(key) = trimmed.strip_suffix(['=', ':']) else {
+        return false;
+    };
+    let key = key.trim_end_matches([' ', '\t']);
+    let key = key.strip_suffix(['"', '\'']).unwrap_or(key);
+    ["HOME", "cwd"].iter().any(|name| {
+        let Some(start) = key.len().checked_sub(name.len()) else {
+            return false;
+        };
+        key.is_char_boundary(start)
+            && key[start..].eq_ignore_ascii_case(name)
+            && key[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+    })
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &[
@@ -190,9 +235,11 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
     if config.structural.posix_home {
         patterns.push(pattern(
             "POSIX home path",
-            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/",
+            // The trailing '/' is optional here; valid_span keeps a path that
+            // ends at the user name only where a home directory is written.
+            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/?",
             "Replace the home path with ~/ or a placeholder / ホームパスを ~/ またはプレースホルダーへ置き換えてください",
-            None,
+            Some(AllowRule::PosixHome),
         ));
     }
     if config.structural.private_ip && !config.structural.ipv4 {

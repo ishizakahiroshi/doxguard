@@ -153,3 +153,29 @@ fn posix_home_pattern_leaves_web_routes_that_end_after_home_alone() {
         format!("/{}/{}/", "home", "synthetic-user")
     );
 }
+
+#[test]
+fn posix_home_ending_at_the_user_name_is_found_where_a_home_is_written() {
+    // Built at run time so the source holds no POSIX home path.
+    let home = format!("/{}/synthetic-user", "home");
+    let users = format!("/{}/synthetic-user", "Users");
+    let route = format!("/{}/dashboard", "home");
+    let body = [
+        // Found: the value of HOME, the argument of cd, a cwd key.
+        format!("HOME={home}"),
+        format!("export HOME=\"{users}\""),
+        format!("cd {home}"),
+        format!("$ cd '{users}' && ls"),
+        format!("{{\"cwd\": \"{home}\"}}"),
+        format!("cwd: {users}"),
+        // Not found: routes and other names that end one segment after home.
+        format!("router.navigate(\"{route}\");"),
+        format!("abcd {route}"),
+        format!("MYHOME={route}"),
+        format!("{{\"redirect\": \"{route}\"}}"),
+        format!("cwd_backup {route}"),
+    ]
+    .join("\n");
+    let found = hits(only("posixHome"), &body);
+    assert_eq!(lines_hit(&found), [1, 2, 3, 4, 5, 6], "{found:?}");
+}
