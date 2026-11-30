@@ -1235,6 +1235,23 @@ fn watch_add_stdin_strips_a_leading_byte_order_mark() {
     assert_eq!(scan.status.code(), Some(1), "{}", combined(&scan));
 }
 
+#[test]
+fn watch_add_stdin_strips_a_byte_order_mark_from_each_concatenated_file() {
+    // Piping several "UTF-8 with BOM" files at once puts U+FEFF at the start
+    // of a later line too.
+    let fixture = WatchFixture::with_lines();
+    fs::write(fixture.list(), "alpha-one\n").unwrap();
+    let output = fixture.watch(
+        &["add", "--stdin"],
+        Some("\u{feff}zebrafish-qux\n\u{feff}quokka-two\n"),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    assert_eq!(
+        fs::read_to_string(fixture.list()).unwrap(),
+        "alpha-one\nzebrafish-qux\nquokka-two\n"
+    );
+}
+
 fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }

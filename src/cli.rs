@@ -642,11 +642,11 @@ fn run_watch_add(args: &WatchAddArgs) -> Result<u8> {
             anyhow::anyhow!("standard input is not valid UTF-8. Send the terms as UTF-8 text")
         })?;
         // Same as --path-from: a file saved as "UTF-8 with BOM" must not glue
-        // U+FEFF onto the first term, which would then never match.
+        // U+FEFF onto the first term, which would then never match. Stripped
+        // per line because several such files can be piped in one run.
         terms.extend(
-            text.trim_start_matches('\u{feff}')
-                .lines()
-                .map(str::to_owned),
+            text.lines()
+                .map(|line| line.trim_start_matches('\u{feff}').to_owned()),
         );
     }
     let cwd = std::env::current_dir()?;
