@@ -140,22 +140,64 @@ const LFS_POINTER_FIRST_LINE: &str = "version https://git-lfs.github.com/spec/v1
 const LFS_POINTER_MAX_BYTES: u64 = 1024;
 pub(crate) const LFS_POINTER_SKIP: &str = "Git LFS pointer; content not inspected";
 
-fn lfs_pointer_line(size: u64, line_number: usize, line: &str) -> bool {
-    size < LFS_POINTER_MAX_BYTES && line_number == 1 && line == LFS_POINTER_FIRST_LINE
+/// Whether the lines (without line endings) form a whole Git LFS pointer: the
+/// version line first, then only `key value` lines, including a SHA-256 `oid`
+/// and a numeric `size`. A small file that merely starts with the version line
+/// is not a pointer and is scanned normally.
+fn lfs_pointer_lines<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
+    if lines.next() != Some(LFS_POINTER_FIRST_LINE) {
+        return false;
+    }
+    let (mut oid, mut size) = (false, false);
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            return false;
+        };
+        let key_ok = !key.is_empty()
+            && key.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte)
+            });
+        if !key_ok || value.is_empty() {
+            return false;
+        }
+        match key {
+            "oid" => {
+                let Some(hex) = value.strip_prefix("sha256:") else {
+                    return false;
+                };
+                if hex.len() != 64
+                    || !hex
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return false;
+                }
+                oid = true;
+            }
+            "size" => {
+                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return false;
+                }
+                size = true;
+            }
+            _ => {}
+        }
+    }
+    oid && size
 }
 
 /// Whether in-memory content is a Git LFS pointer rather than real content.
 pub(crate) fn is_lfs_pointer(content: &[u8]) -> bool {
-    let first = content
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    let first = first.strip_suffix(b"\r").unwrap_or(first);
-    lfs_pointer_line(
-        content.len() as u64,
-        1,
-        std::str::from_utf8(first).unwrap_or_default(),
-    )
+    if content.len() as u64 >= LFS_POINTER_MAX_BYTES {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(content) else {
+        return false;
+    };
+    lfs_pointer_lines(text.lines())
 }
 
 /// Read lines through `read`, withholding them from `on_line` and reporting a
@@ -165,19 +207,22 @@ fn read_unless_lfs_pointer(
     on_line: &mut dyn FnMut(usize, &str),
     read: impl FnOnce(&mut dyn FnMut(usize, &str)) -> LineRead,
 ) -> LineRead {
-    let mut pointer = false;
-    let read = read(&mut |line_number, line| {
-        if lfs_pointer_line(size, line_number, line) {
-            pointer = true;
-        }
-        if !pointer {
-            on_line(line_number, line);
-        }
-    });
-    match read {
-        LineRead::Complete | LineRead::Partial(_) if pointer => LineRead::Skipped(LFS_POINTER_SKIP),
-        read => read,
+    if size >= LFS_POINTER_MAX_BYTES {
+        return read(on_line);
     }
+    // Small enough to hold: decide on the whole text, then hand the lines on
+    // unless it is a pointer.
+    let mut held: Vec<(usize, String)> = Vec::new();
+    let read = read(&mut |line_number, line| held.push((line_number, line.to_owned())));
+    let pointer = matches!(read, LineRead::Complete | LineRead::Partial(_))
+        && lfs_pointer_lines(held.iter().map(|(_, line)| line.as_str()));
+    if pointer {
+        return LineRead::Skipped(LFS_POINTER_SKIP);
+    }
+    for (line_number, line) in &held {
+        on_line(*line_number, line);
+    }
+    read
 }
 
 const BINARY_EXTENSIONS: &[&str] = &[

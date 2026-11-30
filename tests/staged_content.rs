@@ -127,6 +127,37 @@ fn a_large_file_that_only_starts_like_a_pointer_is_still_scanned() {
 }
 
 #[test]
+fn a_small_file_that_only_starts_like_a_pointer_is_still_scanned() {
+    let fixture = tempdir().unwrap();
+    let cwd = fixture.path();
+    init(cwd);
+    fs::write(
+        cwd.join("notes.txt"),
+        "version https://git-lfs.github.com/spec/v1\nhost=192.168.50.9\n",
+    )
+    .unwrap();
+    git(cwd, &["add", "notes.txt"]);
+    let (exit, value) = report(cwd, "--staged");
+    assert_eq!(value["coverage_skips"], 0, "{value}");
+    assert_eq!(value["hits"].as_array().unwrap().len(), 1, "{value}");
+    assert_eq!(exit, 0);
+
+    let reviewed = review::collect(cwd, Some(&cwd.join("doxguard.config.json")), true).unwrap();
+    assert_eq!(reviewed.coverage_skips, 0);
+
+    commit(cwd);
+    for mode in ["--all-tracked", "--history", "--path=notes.txt"] {
+        let (_, value) = report(cwd, mode);
+        assert_eq!(value["coverage_skips"], 0, "{mode}: {value}");
+        assert_eq!(
+            value["hits"].as_array().unwrap().len(),
+            1,
+            "{mode}: {value}"
+        );
+    }
+}
+
+#[test]
 fn staged_baseline_reports_non_utf8_files_as_skips_instead_of_failing() {
     let fixture = tempdir().unwrap();
     let cwd = fixture.path();
