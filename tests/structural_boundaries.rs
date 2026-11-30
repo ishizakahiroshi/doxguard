@@ -1,6 +1,6 @@
 //! Boundary handling of the built-in structural patterns: values written
 //! directly against Japanese text, sentence-final periods after an IPv4
-//! address, and POSIX home paths that end at the user name.
+//! address, and POSIX home paths versus web routes under `/home/`.
 
 use doxguard::{config::Config, patterns};
 use std::{
@@ -125,33 +125,31 @@ fn ipv4_before_a_sentence_final_period_is_found() {
 }
 
 #[test]
-fn posix_home_path_without_trailing_slash_is_found() {
+fn posix_home_pattern_leaves_web_routes_that_end_after_home_alone() {
     // Built at run time so the source holds no POSIX home path.
-    let home = format!("/{}/{}", "home", "synthetic-user");
-    let users = format!("/{}/{}", "Users", "synthetic-user");
     let body = format!(
-        "HOME={home}\ncd {home}\n{{\"cwd\": \"{users}\"}}\nsee {home}/project\nonly /home/ here\n"
+        concat!(
+            "router.navigate(\"/{home}/dashboard\");\n",
+            "const api = '/{users}/profile';\n",
+            "app/{home}/page.tsx\n",
+            "https://example.com/{home}/index.html\n",
+            "see /{home}/synthetic-user/project\n",
+        ),
+        home = "home",
+        users = "Users",
     );
     let found = hits(only("posixHome"), &body);
-    assert_eq!(lines_hit(&found), [1, 2, 3, 4], "{found:?}");
-}
+    assert_eq!(lines_hit(&found), [5], "{found:?}");
 
-#[test]
-fn posix_home_path_keeps_the_trailing_slash_in_the_match() {
     let config = Config::default();
     let built = patterns::build(&config).unwrap();
-    let home = built
+    let pattern = built
         .iter()
         .find(|pattern| pattern.name == "POSIX home path")
         .unwrap();
     let with_slash = format!("see /{}/{}/project", "home", "synthetic-user");
     assert_eq!(
-        home.regex.find(&with_slash).unwrap().as_str(),
+        pattern.regex.find(&with_slash).unwrap().as_str(),
         format!("/{}/{}/", "home", "synthetic-user")
-    );
-    let bare = format!("HOME=/{}/{}", "Users", "synthetic-user");
-    assert_eq!(
-        home.regex.find(&bare).unwrap().as_str(),
-        format!("/{}/{}", "Users", "synthetic-user")
     );
 }

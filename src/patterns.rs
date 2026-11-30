@@ -190,9 +190,7 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
     if config.structural.posix_home {
         patterns.push(pattern(
             "POSIX home path",
-            // The trailing '/' is optional so a path that ends at the user name
-            // (`HOME=/home/<user>`) also hits; when present it stays in the match.
-            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/?",
+            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/",
             "Replace the home path with ~/ or a placeholder / ホームパスを ~/ またはプレースホルダーへ置き換えてください",
             None,
         ));
