@@ -179,3 +179,27 @@ fn posix_home_ending_at_the_user_name_is_found_where_a_home_is_written() {
     let found = hits(only("posixHome"), &body);
     assert_eq!(lines_hit(&found), [1, 2, 3, 4, 5, 6], "{found:?}");
 }
+
+#[test]
+fn posix_home_ending_at_the_user_name_is_not_found_under_a_route_key_named_home() {
+    // Built at run time so the source holds no POSIX home path.
+    let home = format!("/{}/synthetic-user", "home");
+    let route = format!("/{}/dashboard", "home");
+    let body = [
+        // Found: the HOME variable, also as a quoted key in an env object.
+        format!("env HOME={home} make"),
+        format!("{{\"env\": {{\"HOME\": \"{home}\"}}}}"),
+        // Not found: a route under a key or property spelled home.
+        format!("const routes = {{ home: \"{route}\" }};"),
+        format!("home: {route}"),
+        format!("{{\"Home\": \"{route}\"}}"),
+        format!("location.home = '{route}'"),
+        format!("home={route}"),
+        format!("config.HOME = '{route}'"),
+        format!("{{HOME: '{route}'}}"),
+        format!("HOME: {route}"),
+    ]
+    .join("\n");
+    let found = hits(only("posixHome"), &body);
+    assert_eq!(lines_hit(&found), [1, 2], "{found:?}");
+}

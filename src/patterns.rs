@@ -92,6 +92,12 @@ impl StructuralPattern {
 /// where a home directory is written: `HOME=<path>`, `cd <path>`, or a `cwd`
 /// key (`"cwd": "<path>"`, `cwd: <path>`, `cwd=<path>`). An opening quote
 /// before the path is allowed.
+///
+/// `HOME` is the environment variable only: it is matched case-sensitively,
+/// takes `=` (or `:` when the key itself is quoted, as in a JSON env object),
+/// and must start a word in a shell-like position. A route under a key or
+/// property spelled `home` (`home: "/home/<page>"`, `location.home = ...`)
+/// therefore stays quiet.
 fn written_as_a_home(before: &str) -> bool {
     let unquoted = before.strip_suffix(['"', '\'']).unwrap_or(before);
     let trimmed = unquoted.trim_end_matches([' ', '\t']);
@@ -107,22 +113,48 @@ fn written_as_a_home(before: &str) -> bool {
             }
         }
     }
-    let Some(key) = trimmed.strip_suffix(['=', ':']) else {
-        return false;
+    let (separator, key) = match trimmed.strip_suffix(['=', ':']) {
+        Some(key) => (trimmed[key.len()..].chars().next(), key),
+        None => return false,
     };
     let key = key.trim_end_matches([' ', '\t']);
-    let key = key.strip_suffix(['"', '\'']).unwrap_or(key);
-    ["HOME", "cwd"].iter().any(|name| {
-        let Some(start) = key.len().checked_sub(name.len()) else {
-            return false;
-        };
-        key.is_char_boundary(start)
-            && key[start..].eq_ignore_ascii_case(name)
-            && key[..start]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-    })
+    let (quote, key) = match key.strip_suffix(['"', '\'']) {
+        Some(inner) => (key[inner.len()..].chars().next(), inner),
+        None => (None, key),
+    };
+    home_variable(key, quote, separator) || cwd_key(key)
+}
+
+/// `HOME` as the environment variable: `HOME=`, `export HOME=`, `env HOME=`,
+/// or a quoted key (`"HOME": `, `'HOME'=`). Case-sensitive.
+fn home_variable(key: &str, quote: Option<char>, separator: Option<char>) -> bool {
+    let Some(rest) = key.strip_suffix("HOME") else {
+        return false;
+    };
+    let previous = rest.chars().next_back();
+    match quote {
+        // A quoted key must be exactly `HOME` between matching quotes.
+        Some(quote) => previous == Some(quote),
+        // An unquoted name is a shell or dotenv assignment.
+        None => {
+            separator == Some('=')
+                && previous.is_none_or(|c| c.is_whitespace() || ";&|(`".contains(c))
+        }
+    }
+}
+
+/// A `cwd` key (`"cwd": `, `cwd: `, `cwd=`), on a word boundary.
+fn cwd_key(key: &str) -> bool {
+    let name = "cwd";
+    let Some(start) = key.len().checked_sub(name.len()) else {
+        return false;
+    };
+    key.is_char_boundary(start)
+        && key[start..].eq_ignore_ascii_case(name)
+        && key[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &[
