@@ -9,6 +9,7 @@ enum AllowRule {
     Domain,
     Ipv4,
     PrivateRepo,
+    PosixHome,
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +46,7 @@ impl StructuralPattern {
                         .any(|allowed| allowed.eq_ignore_ascii_case(repo))
                 })
             }
-            None => false,
+            Some(AllowRule::PosixHome) | None => false,
         }
     }
 
@@ -63,17 +64,100 @@ impl StructuralPattern {
                         && line[span.end + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())))
             }
             Some(AllowRule::Ipv4) => {
-                !before.is_some_and(|c| c.is_ascii_digit() || c == '.')
-                    && !after.is_some_and(|c| c.is_ascii_digit() || c == '.')
+                // A '.' after the address only continues it when a digit follows;
+                // otherwise it ends the sentence (`... 192.0.2.1.`).
+                !(before.is_some_and(|c| c.is_ascii_digit() || c == '.')
+                    || after.is_some_and(|c| c.is_ascii_digit())
+                    || (after == Some('.')
+                        && line[span.end + 1..].starts_with(|c: char| c.is_ascii_digit())))
             }
             Some(AllowRule::Email) => {
                 let trailing_domain = after == Some('.')
                     && line[span.end + 1..].starts_with(|c: char| c.is_ascii_alphanumeric());
                 trailing_domain || !is_density_image_name(&line[span.clone()])
             }
+            // `/home/<name>/...` always counts. A path that ends at the user name
+            // counts only where a home directory is written (the value of HOME,
+            // the argument of cd, a cwd key), so web routes such as
+            // `/home/<page>` stay quiet.
+            Some(AllowRule::PosixHome) => {
+                line[span.clone()].ends_with('/') || written_as_a_home(&line[..span.start])
+            }
             _ => true,
         }
     }
+}
+
+/// Whether the text before a home path that ends at the user name places it
+/// where a home directory is written: `HOME=<path>`, `cd <path>`, or a `cwd`
+/// key (`"cwd": "<path>"`, `cwd: <path>`, `cwd=<path>`). An opening quote
+/// before the path is allowed.
+///
+/// `HOME` is the environment variable only: it is matched case-sensitively,
+/// takes `=` (or `:` when the key itself is quoted, as in a JSON env object),
+/// and must start a word in a shell-like position, inside a quote or after
+/// another `=` (`Environment="HOME=..."`, `--env=HOME=...`). A route under a key or
+/// property spelled `home` (`home: "/home/<page>"`, `location.home = ...`)
+/// therefore stays quiet.
+fn written_as_a_home(before: &str) -> bool {
+    let unquoted = before.strip_suffix(['"', '\'']).unwrap_or(before);
+    let trimmed = unquoted.trim_end_matches([' ', '\t']);
+    // `cd` as a command word followed by at least one blank.
+    if trimmed.len() < unquoted.len() {
+        if let Some(rest) = trimmed.strip_suffix("cd") {
+            if rest
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || ";&|(`$".contains(c))
+            {
+                return true;
+            }
+        }
+    }
+    let (separator, key) = match trimmed.strip_suffix(['=', ':']) {
+        Some(key) => (trimmed[key.len()..].chars().next(), key),
+        None => return false,
+    };
+    let key = key.trim_end_matches([' ', '\t']);
+    let (quote, key) = match key.strip_suffix(['"', '\'']) {
+        Some(inner) => (key[inner.len()..].chars().next(), inner),
+        None => (None, key),
+    };
+    home_variable(key, quote, separator) || cwd_key(key)
+}
+
+/// `HOME` as the environment variable: `HOME=`, `export HOME=`, `env HOME=`,
+/// `"HOME=`, `--env=HOME=`, or a quoted key (`"HOME": `, `'HOME'=`). Case-sensitive.
+fn home_variable(key: &str, quote: Option<char>, separator: Option<char>) -> bool {
+    let Some(rest) = key.strip_suffix("HOME") else {
+        return false;
+    };
+    let previous = rest.chars().next_back();
+    match quote {
+        // A quoted key must be exactly `HOME` between matching quotes.
+        Some(quote) => previous == Some(quote),
+        // An unquoted name is a shell or dotenv assignment, also when the
+        // assignment itself sits inside quotes or after another '='
+        // (`Environment="HOME=..."`, `- "HOME=..."`, `--env=HOME=...`).
+        None => {
+            separator == Some('=')
+                && previous.is_none_or(|c| c.is_whitespace() || ";&|(`\"'=".contains(c))
+        }
+    }
+}
+
+/// A `cwd` key (`"cwd": `, `cwd: `, `cwd=`), on a word boundary.
+fn cwd_key(key: &str) -> bool {
+    let name = "cwd";
+    let Some(start) = key.len().checked_sub(name.len()) else {
+        return false;
+    };
+    key.is_char_boundary(start)
+        && key[start..].eq_ignore_ascii_case(name)
+        && key[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &[
@@ -186,17 +270,22 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
     if config.structural.posix_home {
         patterns.push(pattern(
             "POSIX home path",
-            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/",
+            // The trailing '/' is optional here; valid_span keeps a path that
+            // ends at the user name only where a home directory is written.
+            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/?",
             "Replace the home path with ~/ or a placeholder / ホームパスを ~/ またはプレースホルダーへ置き換えてください",
-            None,
+            Some(AllowRule::PosixHome),
         ));
     }
     if config.structural.private_ip && !config.structural.ipv4 {
         // Real octets only (0-255, zero padding allowed) so version strings like
         // 10.999.0.1 stay quiet while inventory-style 192.168.001.100 still hits.
+        // ASCII word boundaries: a Unicode `\b` sees no boundary between a
+        // Japanese character and a digit, which hid an address written with no
+        // space between it and the surrounding Japanese text.
         const OCTET: &str = r"(?:25[0-5]|2[0-4]\d|[01]?\d?\d)";
         let private_ip = format!(
-            r"\b(?:10\.{OCTET}\.{OCTET}\.{OCTET}|172\.(?:1[6-9]|2\d|3[01])\.{OCTET}\.{OCTET}|192\.168\.{OCTET}\.{OCTET})\b"
+            r"(?-u:\b)(?:10\.{OCTET}\.{OCTET}\.{OCTET}|172\.(?:1[6-9]|2\d|3[01])\.{OCTET}\.{OCTET}|192\.168\.{OCTET}\.{OCTET})(?-u:\b)"
         );
         patterns.push(pattern(
             "Private IPv4 (RFC1918)",
@@ -233,7 +322,9 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
     if config.structural.email {
         patterns.push(pattern(
             "Email address (not on public allowlist)",
-            r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}\b",
+            // ASCII word boundaries so addresses written directly against
+            // Japanese text are still found (see the private IPv4 pattern).
+            r"(?-u:\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}(?-u:\b)",
             "Remove the non-public email or add an explicitly public address/domain to allow / 非公開メールを削除するか、公開済みと確認したアドレスまたはドメインを許可設定へ追加してください",
             Some(AllowRule::Email),
         ));

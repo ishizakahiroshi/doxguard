@@ -133,6 +133,98 @@ pub(crate) enum ContentLoad {
     CoverageSkip(&'static str),
 }
 
+/// First line of a Git LFS pointer. Git stores only the pointer, so reading
+/// it is not a scan of the tracked content.
+const LFS_POINTER_FIRST_LINE: &str = "version https://git-lfs.github.com/spec/v1";
+/// Git LFS pointers are always smaller than this.
+const LFS_POINTER_MAX_BYTES: u64 = 1024;
+pub(crate) const LFS_POINTER_SKIP: &str = "Git LFS pointer; content not inspected";
+
+/// Whether the lines (without line endings) form a whole Git LFS pointer: the
+/// version line first, then only `key value` lines, including a SHA-256 `oid`
+/// and a numeric `size`. A small file that merely starts with the version line
+/// is not a pointer and is scanned normally.
+fn lfs_pointer_lines<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
+    if lines.next() != Some(LFS_POINTER_FIRST_LINE) {
+        return false;
+    }
+    let (mut oid, mut size) = (false, false);
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            return false;
+        };
+        let key_ok = !key.is_empty()
+            && key.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte)
+            });
+        if !key_ok || value.is_empty() {
+            return false;
+        }
+        match key {
+            "oid" => {
+                let Some(hex) = value.strip_prefix("sha256:") else {
+                    return false;
+                };
+                if hex.len() != 64
+                    || !hex
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return false;
+                }
+                oid = true;
+            }
+            "size" => {
+                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return false;
+                }
+                size = true;
+            }
+            _ => {}
+        }
+    }
+    oid && size
+}
+
+/// Whether in-memory content is a Git LFS pointer rather than real content.
+pub(crate) fn is_lfs_pointer(content: &[u8]) -> bool {
+    if content.len() as u64 >= LFS_POINTER_MAX_BYTES {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(content) else {
+        return false;
+    };
+    lfs_pointer_lines(text.lines())
+}
+
+/// Read lines through `read`, withholding them from `on_line` and reporting a
+/// coverage skip when the content of `size` bytes is a Git LFS pointer.
+fn read_unless_lfs_pointer(
+    size: u64,
+    on_line: &mut dyn FnMut(usize, &str),
+    read: impl FnOnce(&mut dyn FnMut(usize, &str)) -> LineRead,
+) -> LineRead {
+    if size >= LFS_POINTER_MAX_BYTES {
+        return read(on_line);
+    }
+    // Small enough to hold: decide on the whole text, then hand the lines on
+    // unless it is a pointer.
+    let mut held: Vec<(usize, String)> = Vec::new();
+    let read = read(&mut |line_number, line| held.push((line_number, line.to_owned())));
+    let pointer = matches!(read, LineRead::Complete | LineRead::Partial(_))
+        && lfs_pointer_lines(held.iter().map(|(_, line)| line.as_str()));
+    if pointer {
+        return LineRead::Skipped(LFS_POINTER_SKIP);
+    }
+    for (line_number, line) in &held {
+        on_line(*line_number, line);
+    }
+    read
+}
+
 const BINARY_EXTENSIONS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".icns", ".cur", ".avif", ".heic",
     ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".exe", ".dll", ".so", ".dylib",
@@ -344,20 +436,205 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 }
 
 /// One file to scan. `path` is what every file-system check and exemption uses;
-/// `display` is the name reports show. They differ only for `--path` targets.
+/// `display` is the name reports show. `name` is the part of the path that is
+/// matched against the watchlist: the repository-relative path, or for `--path`
+/// targets the part below the working directory (or below a named root outside
+/// it), never a location the scan did not name. They differ only for `--path`
+/// targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanTarget {
     pub path: String,
     pub display: String,
+    pub name: String,
 }
 
 impl From<String> for ScanTarget {
     fn from(path: String) -> Self {
         Self {
             display: path.clone(),
+            name: path.clone(),
             path,
         }
     }
+}
+
+/// Source prefix of a watchlist hit found in a file or directory name. Such a
+/// hit has line number 0.
+pub const PATH_SOURCE_PREFIX: &str = "path: ";
+
+/// Watchlist hits in a target's `name`, reported at line 0. Inline directives
+/// do not apply (a path has no line to carry one); `allow.names` and the short
+/// needle boundary apply exactly as they do to content.
+fn path_watchlist_hits(
+    name: &str,
+    file: &str,
+    blob_oid: Option<&str>,
+    matcher: &WatchlistMatcher,
+    config: &Config,
+) -> Vec<ScanHit> {
+    path_watchlist_spans(name, file, blob_oid, matcher, config)
+        .into_iter()
+        .map(|(_, hit)| hit)
+        .collect()
+}
+
+/// Like [`path_watchlist_hits`], with every part of the (slash-separated) name
+/// that holds the hit's word. The matcher reports a word once per name, so
+/// the parts cover every occurrence, not just the reported one; a part is the
+/// name up to the end of the component that holds the end of an occurrence.
+fn path_watchlist_spans(
+    name: &str,
+    file: &str,
+    blob_oid: Option<&str>,
+    matcher: &WatchlistMatcher,
+    config: &Config,
+) -> Vec<(Vec<String>, ScanHit)> {
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let name = native_exemption_path(name);
+    let haystack = if config.noise.ascii_case_insensitive {
+        name.to_ascii_lowercase()
+    } else {
+        name.clone()
+    };
+    matcher
+        .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
+        .map(|(item, span)| {
+            let parts = occurrence_parts(&name, &haystack, &item.needle, matcher, config);
+            let hit = ScanHit {
+                blob_oid: blob_oid.map(str::to_owned),
+                file: file.to_owned(),
+                line_number: 0,
+                matched: name[span].to_owned(),
+                variable: None,
+                source: format!("{PATH_SOURCE_PREFIX}{}", item.source),
+                kind: HitKind::Watchlist,
+                suggestion:
+                    "Rename the file or directory so its path does not contain the watchlist-derived value"
+                        .to_owned(),
+            };
+            (parts, hit)
+        })
+        .collect()
+}
+
+/// The slash-separated `name` up to the end of the component that holds byte
+/// `end` (the end of a match): `a/<word>/b.md` with the match in the middle
+/// gives `a/<word>`.
+fn name_part(name: &str, end: usize) -> &str {
+    match name[end..].find('/') {
+        Some(offset) => &name[..end + offset],
+        None => name,
+    }
+}
+
+/// The parts of `name` (see [`name_part`]) that hold an occurrence of
+/// `needle` in `haystack` that the matcher counts, overlapping occurrences
+/// included: the same needles (`allow.names` applied) and the same short
+/// needle boundary as the hit itself, so a word inside a longer word does not
+/// add a part. `haystack` is `name` or its ASCII lowercase, so byte offsets
+/// agree. Empty only when no counted occurrence exists.
+fn occurrence_parts(
+    name: &str,
+    haystack: &str,
+    needle: &str,
+    matcher: &WatchlistMatcher,
+    config: &Config,
+) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for (item, span) in
+        matcher.occurrences_with_boundary(haystack, config.noise.short_needle_max_length)
+    {
+        if item.needle != needle {
+            continue;
+        }
+        let part = name_part(name, span.end);
+        if !parts.iter().any(|known| known == part) {
+            parts.push(part.to_owned());
+        }
+    }
+    parts
+}
+
+/// Whether every part holding a name hit is already in `HEAD`. No parts
+/// means the hit could not be placed, which answers false.
+fn parts_in_head(parts: &[String], cwd: &Path) -> bool {
+    !parts.is_empty() && parts.iter().all(|part| path_in_head(part, cwd))
+}
+
+/// Whether a name hit in `file` (repository-relative) is already in `HEAD`:
+/// every occurrence of `matched` that the matcher counts (same case rule,
+/// needles and short needle boundary as the scan) lies in a part of the path,
+/// a directory or the file itself, that `HEAD` has. A name with no counted
+/// occurrence falls back to the whole path. Any Git failure answers false.
+pub(crate) fn name_hit_in_head(
+    file: &str,
+    matched: &str,
+    matcher: &WatchlistMatcher,
+    config: &Config,
+    cwd: &Path,
+) -> bool {
+    let name = native_exemption_path(file);
+    let case_insensitive = config.noise.ascii_case_insensitive;
+    let haystack = if case_insensitive {
+        name.to_ascii_lowercase()
+    } else {
+        name.clone()
+    };
+    let needle = crate::watchlist::normalize_needle(matched, case_insensitive);
+    let parts = occurrence_parts(&name, &haystack, &needle, matcher, config);
+    if parts.is_empty() {
+        return path_in_head(file, cwd);
+    }
+    parts_in_head(&parts, cwd)
+}
+
+/// Whether `path` (repository-relative; a file or a directory) exists in
+/// `HEAD`. Any failure, including an unborn `HEAD`, answers false, so a
+/// baseline never hides a path it could not confirm.
+pub(crate) fn path_in_head(path: &str, cwd: &Path) -> bool {
+    let Ok(git) = git_program() else {
+        return false;
+    };
+    Command::new(git)
+        .current_dir(cwd)
+        .args([
+            "--no-replace-objects",
+            "cat-file",
+            "-e",
+            &format!("HEAD:{path}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The part of a `--path` root matched against the watchlist: the root itself
+/// when it stays below the working directory, otherwise nothing (only what is
+/// found by walking below it).
+fn path_mode_name(root: &Path, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+    let relative = if root.is_absolute() {
+        root.strip_prefix(cwd).ok()
+    } else {
+        Some(root)
+    };
+    relative
+        .filter(|relative| {
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        })
+        .map(|relative| {
+            relative
+                .components()
+                .filter(|part| matches!(part, Component::Normal(_)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Explicit `--path` roots are read through any linked parent directory. Return the
@@ -391,27 +668,24 @@ pub fn first_root_through_linked_ancestor(roots: &[PathBuf], cwd: &Path) -> Opti
 /// Each target is checked at the cwd-joined path, but reported as the user spelled
 /// it plus the part found by walking a directory, so a report never adds the cwd
 /// (often the home directory) that the command did not name.
-pub fn files_from_paths(roots: &[PathBuf], cwd: &Path, config: &Config) -> Result<Vec<ScanTarget>> {
+/// Configured `exemptPaths` are not pruned here: path mode still reads them for
+/// the watchlist, the same as every other mode.
+pub fn files_from_paths(roots: &[PathBuf], cwd: &Path) -> Result<Vec<ScanTarget>> {
     fn visit(
         path: &Path,
         display: &Path,
-        cwd: &Path,
-        config: &Config,
-        files: &mut HashMap<PathBuf, PathBuf>,
+        name: &Path,
+        files: &mut HashMap<PathBuf, (PathBuf, PathBuf)>,
     ) -> Result<()> {
-        let native = path.to_str().context("scan path was not UTF-8")?;
+        path.to_str().context("scan path was not UTF-8")?;
         let meta = fs::symlink_metadata(path).context("cannot inspect requested scan path")?;
-        if configured_path_exempt(native, cwd, config) {
-            return Ok(());
-        }
         if meta.is_dir() && !is_link(&meta) {
             for entry in fs::read_dir(path).context("cannot enumerate scan directory")? {
                 let entry = entry.context("cannot read scan directory entry")?;
                 visit(
                     &entry.path(),
                     &display.join(entry.file_name()),
-                    cwd,
-                    config,
+                    &name.join(entry.file_name()),
                     files,
                 )?;
             }
@@ -419,7 +693,7 @@ pub fn files_from_paths(roots: &[PathBuf], cwd: &Path, config: &Config) -> Resul
             // The same file named twice keeps the first spelling.
             files
                 .entry(path.to_path_buf())
-                .or_insert_with(|| display.to_path_buf());
+                .or_insert_with(|| (display.to_path_buf(), name.to_path_buf()));
         }
         Ok(())
     }
@@ -433,7 +707,7 @@ pub fn files_from_paths(roots: &[PathBuf], cwd: &Path, config: &Config) -> Resul
         }
         // Keep native path semantics: collapsing a symlink/.. changes its target.
         let path = cwd.join(root);
-        visit(&path, root, cwd, config, &mut files)?;
+        visit(&path, root, &path_mode_name(root, cwd), &mut files)?;
     }
     let utf8 = |path: PathBuf| {
         path.into_os_string()
@@ -442,10 +716,11 @@ pub fn files_from_paths(roots: &[PathBuf], cwd: &Path, config: &Config) -> Resul
     };
     let mut files: Vec<_> = files
         .into_iter()
-        .map(|(path, display)| {
+        .map(|(path, (display, name))| {
             Ok(ScanTarget {
                 path: utf8(path)?,
                 display: utf8(display)?,
+                name: utf8(name)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -735,13 +1010,12 @@ pub fn path_is_exempt(path: &str, exempt: &str) -> bool {
 }
 
 fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eligibility {
-    if mode == ScanMode::Paths && configured_path_exempt(path, cwd, config) {
-        return Eligibility::QuietSkip;
-    }
+    // Only the built-in exemptions skip a file outright, and path mode does not
+    // use them. Explicit `exemptPaths` fall through to the WatchlistOnly kind
+    // below in every mode.
     if mode != ScanMode::Paths
-        && config.include_default_exempt_paths
         && config
-            .all_exempt_paths()
+            .default_exempt_paths()
             .any(|exempt| path_is_exempt(path, exempt))
     {
         return Eligibility::QuietSkip;
@@ -791,7 +1065,11 @@ fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eli
     // identity must not hide in an "exempt" file); lockfiles keep structural
     // matching (private hosts / paths / IPs) but drop noisy watchlist matching.
     let kind = if mode == ScanMode::Paths {
-        ScanKind::Full
+        if configured_path_exempt(path, cwd, config) {
+            ScanKind::WatchlistOnly
+        } else {
+            ScanKind::Full
+        }
     } else if config
         .all_exempt_paths()
         .any(|exempt| path_is_exempt(&normalized, exempt))
@@ -959,16 +1237,19 @@ fn read_scan_lines(
         Ok(file) => file,
         Err(_) => return LineRead::Skipped("unreadable content"),
     };
+    let size = file.metadata().map_or(u64::MAX, |metadata| metadata.len());
     let reader = BufReader::new(file.take(read_cap(max_file_size)));
-    match for_each_line(reader, mode == ScanMode::Paths, max_file_size, on_line) {
-        Ok(LinesEnd::Complete {
-            replaced: false, ..
-        }) => LineRead::Complete,
-        Ok(LinesEnd::Complete { replaced: true, .. }) => LineRead::Partial("non-UTF-8 content"),
-        Ok(LinesEnd::OverLimit) => LineRead::Skipped("oversize content"),
-        Ok(LinesEnd::NonUtf8) => LineRead::Skipped("non-UTF-8 content"),
-        Err(_) => LineRead::Skipped("unreadable content"),
-    }
+    read_unless_lfs_pointer(size, on_line, |on_line| {
+        match for_each_line(reader, mode == ScanMode::Paths, max_file_size, on_line) {
+            Ok(LinesEnd::Complete {
+                replaced: false, ..
+            }) => LineRead::Complete,
+            Ok(LinesEnd::Complete { replaced: true, .. }) => LineRead::Partial("non-UTF-8 content"),
+            Ok(LinesEnd::OverLimit) => LineRead::Skipped("oversize content"),
+            Ok(LinesEnd::NonUtf8) => LineRead::Skipped("non-UTF-8 content"),
+            Err(_) => LineRead::Skipped("unreadable content"),
+        }
+    })
 }
 
 fn read_staged_lines(
@@ -1030,27 +1311,29 @@ fn read_staged_lines(
     let Ok(mut child) = spawned else {
         return LineRead::Skipped(UNREADABLE);
     };
-    let ended = child.stdout.take().map(|stdout| {
-        // Reading one byte past the probed size detects any mismatch.
-        let reader = BufReader::new(stdout.take(size.saturating_add(1)));
-        for_each_line(reader, false, None, on_line)
-    });
-    if !ended
-        .as_ref()
-        .is_some_and(|ended| staged_read_complete(ended, size, true))
-    {
-        // Stop a blob that is no longer being read instead of draining it.
-        let _ = child.kill();
-    }
-    let exited = child.wait().is_ok_and(|status| status.success());
-    if ended
-        .as_ref()
-        .is_some_and(|ended| staged_read_complete(ended, size, exited))
-    {
-        LineRead::Complete
-    } else {
-        LineRead::Skipped(UNREADABLE)
-    }
+    read_unless_lfs_pointer(size, on_line, |on_line| {
+        let ended = child.stdout.take().map(|stdout| {
+            // Reading one byte past the probed size detects any mismatch.
+            let reader = BufReader::new(stdout.take(size.saturating_add(1)));
+            for_each_line(reader, false, None, on_line)
+        });
+        if !ended
+            .as_ref()
+            .is_some_and(|ended| staged_read_complete(ended, size, true))
+        {
+            // Stop a blob that is no longer being read instead of draining it.
+            let _ = child.kill();
+        }
+        let exited = child.wait().is_ok_and(|status| status.success());
+        if ended
+            .as_ref()
+            .is_some_and(|ended| staged_read_complete(ended, size, exited))
+        {
+            LineRead::Complete
+        } else {
+            LineRead::Skipped(UNREADABLE)
+        }
+    })
 }
 
 /// A staged blob counts as scanned only when exactly the probed number of
@@ -1400,7 +1683,19 @@ fn scan_targets_inner(
     let mut warnings = warnings;
     let mut coverage_skips = 0usize;
     let mut files: Vec<(ScanTarget, ScanKind)> = Vec::new();
+    // File and directory names are matched for every target, including ones
+    // whose content is skipped (binaries, lockfiles, exemptions, coverage skips).
+    // Each name hit carries the parts of the path that hold its word (a
+    // directory or the file name), which the staged baseline looks up in HEAD.
+    let mut path_hits: Vec<(Vec<String>, ScanHit)> = Vec::new();
     for target in targets {
+        path_hits.extend(path_watchlist_spans(
+            &target.name,
+            &target.display,
+            None,
+            matcher,
+            config,
+        ));
         match classify_path(&target.path, cwd, config, mode) {
             Eligibility::Scan(kind) => files.push((target, kind)),
             Eligibility::QuietSkip => {}
@@ -1478,6 +1773,20 @@ fn scan_targets_inner(
             keep
         });
     }
+    // A name already in HEAD is an existing finding, like an unchanged line.
+    // Each hit is judged by the parts of the path that hold its word, so a new
+    // file in a directory whose name is already in HEAD adds no new finding,
+    // while a new file or directory name carrying the word still does.
+    let mut found = Vec::with_capacity(path_hits.len() + hits.len());
+    for (parts, hit) in path_hits {
+        if baseline_applied && parts_in_head(&parts, cwd) {
+            baseline_suppressed_hits += 1;
+        } else {
+            found.push(hit);
+        }
+    }
+    found.append(&mut hits);
+    let hits = found;
     Ok(ScanResult {
         watchlist_statistics: matcher.statistics().clone(),
         baseline_applied,
@@ -1568,13 +1877,14 @@ fn staged_added_lines(path: &str, cwd: &Path) -> Result<AddedLines> {
             Ok(_) => {}
             Err(_) => break Err(anyhow!("cannot determine staged baseline; diff unreadable")),
         }
-        let Ok(line) = std::str::from_utf8(&buffer) else {
-            break Err(anyhow!("staged baseline diff must be UTF-8"));
-        };
-        if !line.starts_with("@@") {
+        // Content lines may hold any bytes (a non-UTF-8 file is a coverage skip
+        // on its own), so only hunk headers are decoded. The header regex reads
+        // only the ASCII line numbers, so a non-UTF-8 function name is harmless.
+        if !buffer.starts_with(b"@@") {
             continue;
         }
-        match hunk_range(&hunk, line) {
+        let line = String::from_utf8_lossy(&buffer);
+        match hunk_range(&hunk, &line) {
             Ok(range) => ranges.push(range),
             Err(error) => break Err(error),
         }

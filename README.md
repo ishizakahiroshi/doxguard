@@ -175,9 +175,10 @@ Exactly one mode is required:
 - `--path` / `--path-from`: literal files or recursively scanned directories, including
   files outside git. Repeat `--path` or combine it with a UTF-8 path list (one literal
   path per line). Empty lists and missing paths return exit 2. Directory links and
-  Windows junctions are never followed; they count as coverage skips. Path mode uses
-  configured `exemptPaths` and binary-extension exclusions, but does not inherit the
-  built-in repository exemptions for tests, config, lockfiles, and local docs.
+  Windows junctions are never followed; they count as coverage skips. Path mode applies
+  configured `exemptPaths` the same way as the other modes (structural checks skipped,
+  watchlist matching still runs) and uses binary-extension exclusions, but does not
+  inherit the built-in repository exemptions for tests, config, lockfiles, and local docs.
   Relative configured exemptions are interpreted from the working directory.
   Findings and skip warnings name each file as it was passed, plus the part found
   by walking a directory; the working directory's absolute path is not added.
@@ -194,9 +195,27 @@ URL or started at `/` is hidden in a relative file name too.
 A name you write on the command line is reported as written (for example,
 running `--path <name>` from inside your home folder reports that folder name).
 
+File and directory names are checked against the watchlist too, in every mode, so a
+private name in a path blocks even when the file's content is clean (or is never read,
+such as a binary or an exempt file). Only the watchlist applies to names, with
+`allow.names` and `noise.shortNeedleMaxLength` as for content; inline directives do not.
+The name checked is the repository-relative path; for `--path` it is the path below the
+working directory, or for a root outside it only the part found below that root, so
+the location you scan from is never matched. A name hit is reported with line number
+`0`, kind `watchlist` and a `source` that starts with `path: ` followed by the watchlist
+label. With `noise.stagedAddedLinesOnly`, a name hit counts as an existing finding, like
+an unchanged line, when every directory or file name in the path that holds the word
+already exists in `HEAD`: a new file in a directory whose name is already in `HEAD` is
+not a new finding, but a new file or directory name carrying the word is. Only
+occurrences that would be a hit on their own count here, so a short word inside a longer
+word (under `noise.shortNeedleMaxLength`) does not make a name new.
+
 `--strict` (or config `allow.disallowBareAllow` + `failOnSkip`) turns on a harder gate: bare
-`doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / symlink) fail
-when combined with `--block`. Prefer `--strict` in CI.
+`doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / symlink /
+Git LFS pointer) fail when combined with `--block`. Prefer `--strict` in CI.
+
+A Git LFS pointer is only a reference to the tracked content, so it is reported as a
+coverage skip rather than as a scanned file. Fetch the content and scan it with `--path`.
 
 For instruction files that must use only the configured allowlist, also set
 `allow.disallowInlineAllow: true` to ignore all inline allow directives (default: off).
@@ -222,6 +241,8 @@ coverage skips under strict/`failOnSkip`), and `2` means usage or configuration 
 ## Configuration
 
 `doxguard.config.json` supports line lists and CSV columns. Numeric CSV columns are 1-based.
+The first CSV row is always read as the header and never becomes a watchlist term, even when
+the column is selected by number; give header-less CSV files a header row.
 
 ```json
 {
@@ -292,7 +313,7 @@ file or path named exactly `generated`, not the `generated/` subtree.
 Built-in structural checks detect:
 
 - personal Windows absolute-path prefixes
-- POSIX user home paths
+- POSIX user home paths: `/home/<name>/` or `/Users/<name>/` followed by more path, and a path that ends at the user name where a home directory is written (the value of the `HOME` environment variable as `HOME=` (also inside quotes or after another `=`, as in `Environment="HOME=..."` or `--env=HOME=...`) or a quoted `"HOME":` key, the argument of `cd`, or a `cwd` key such as `"cwd": "..."`). `HOME` is matched case-sensitively, so a web route such as `/home/<page>`, also under a key or property spelled `home` (`home: "/home/<page>"`, `location.home = ...`), is not reported.
 - RFC1918 private IPv4 addresses
 - email addresses not covered by the public allowlist (image names like `icon@2x.png` are not treated as emails)
 
@@ -418,8 +439,8 @@ MIT © Hiroshi Ishizaka (ishizakahiroshi)
 - CI and generated workflows use Node.js 24 LTS. Rust MSRV remains 1.85.
   Release jobs consume one resolved tag commit and require Validate for that SHA.
   New canonical releases include SOURCE_COMMIT.txt in the checksum manifest.
-  npm-only recovery of legacy archives remains supported, with unverified source
-  provenance explicitly warned when that marker is unavailable.
+  Releases without SOURCE_COMMIT.txt (v0.1.0) cannot be recovered with npm_only;
+  the recovery job stops when the marker is missing.
   npm publishing runs in the `release` environment: only `v*` tag refs may use it,
   and each run waits for maintainer approval. Dispatch npm-only recovery on the tag ref.
 - See [SECURITY.md](SECURITY.md) before reporting a possible vulnerability.

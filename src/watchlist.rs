@@ -83,12 +83,35 @@ impl WatchlistMatcher {
         &self.statistics
     }
 
+    /// First occurrence per needle that passes the short needle boundary
+    /// (`maximum`, 0 for none), with its byte range in the haystack.
     pub fn matches_spanned_with_boundary<'a>(
         &'a self,
         line: &'a str,
         maximum: usize,
     ) -> impl Iterator<Item = (&'a WatchlistItem, std::ops::Range<usize>)> {
         let mut seen = HashSet::new();
+        self.counted_occurrences(line, maximum)
+            .filter_map(move |(index, span)| seen.insert(index).then(|| (&self.items[index], span)))
+    }
+
+    /// Every occurrence the matcher counts, overlapping ones included: the
+    /// same needles (so `allow.names` is already applied) and the same short
+    /// needle boundary as [`Self::matches_spanned_with_boundary`].
+    pub fn occurrences_with_boundary<'a>(
+        &'a self,
+        line: &'a str,
+        maximum: usize,
+    ) -> impl Iterator<Item = (&'a WatchlistItem, std::ops::Range<usize>)> {
+        self.counted_occurrences(line, maximum)
+            .map(move |(index, span)| (&self.items[index], span))
+    }
+
+    fn counted_occurrences<'a>(
+        &'a self,
+        line: &'a str,
+        maximum: usize,
+    ) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> + 'a {
         self.matcher
             .as_ref()
             .into_iter()
@@ -105,8 +128,7 @@ impl WatchlistMatcher {
                         return None;
                     }
                 }
-                seen.insert(index)
-                    .then(|| (&self.items[index], found.start()..found.end()))
+                Some((index, found.start()..found.end()))
             })
     }
 }

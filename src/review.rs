@@ -141,9 +141,14 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
         {
             ContentLoad::CoverageSkip("oversize staged blob")
         } else {
-            match String::from_utf8(git(cwd, &["cat-file", "blob", oid])?) {
-                Ok(text) => ContentLoad::Text(text),
-                Err(_) => ContentLoad::CoverageSkip("non-UTF-8 staged blob"),
+            let blob = git(cwd, &["cat-file", "blob", oid])?;
+            if scan::is_lfs_pointer(&blob) {
+                ContentLoad::CoverageSkip(scan::LFS_POINTER_SKIP)
+            } else {
+                match String::from_utf8(blob) {
+                    Ok(text) => ContentLoad::Text(text),
+                    Err(_) => ContentLoad::CoverageSkip("non-UTF-8 staged blob"),
+                }
             }
         };
         contents.insert(path.clone(), content);
@@ -165,20 +170,35 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
         if ranges.contains_key(&hit.file) {
             continue;
         }
+        // Same hardening as the scan baseline diff: user color, context and
+        // attribute settings must not change which lines count as added.
         let mut args = vec![
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--find-renames",
-            "--unified=0",
-            "--",
+            "--no-replace-objects".to_owned(),
+            "diff".to_owned(),
+            "--cached".to_owned(),
+            "--no-ext-diff".to_owned(),
+            "--no-textconv".to_owned(),
+            "--find-renames".to_owned(),
+            "--no-color".to_owned(),
+            "--text".to_owned(),
+            "--unified=0".to_owned(),
+            "--inter-hunk-context=0".to_owned(),
+            "--".to_owned(),
         ];
         if let Some(old) = originals.get(&hit.file) {
-            args.push(old);
+            args.push(format!(":(literal){old}"));
         }
-        args.push(&hit.file);
-        let diff = git(cwd, &args).ok().and_then(|b| String::from_utf8(b).ok());
+        args.push(format!(":(literal){}", hit.file));
+        let diff = Command::new(scan::git_program()?)
+            .args(&args)
+            // GIT_DIFF_OPTS can override --unified=0 and turn context into added ranges.
+            .env_remove("GIT_DIFF_OPTS")
+            .current_dir(cwd)
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok());
         let parsed = diff.map(|diff| {
             re.captures_iter(&diff)
                 .filter_map(|c| {
@@ -196,6 +216,27 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
         .hits
         .into_iter()
         .map(|hit| {
+            // A hit in the file or directory name (line 0) has no line context;
+            // it is new unless the part of the path holding the word (a
+            // directory or the file name) is already in HEAD.
+            if hit.line_number == 0 {
+                let change = if scan::name_hit_in_head(
+                    &hit.file,
+                    &hit.matched,
+                    &words.matcher,
+                    &loaded.config,
+                    cwd,
+                ) {
+                    "existing"
+                } else {
+                    "added"
+                };
+                return Finding {
+                    hit,
+                    change: change.to_owned(),
+                    context: String::new(),
+                };
+            }
             let change = match ranges.get(&hit.file).and_then(Option::as_ref) {
                 Some(ranges) if ranges.iter().any(|r| r.contains(&hit.line_number)) => "added",
                 Some(_) => "existing",
@@ -350,11 +391,40 @@ pub fn write(dir: &Path, review: &Review) -> Result<PathBuf> {
         return Err(e.into());
     }
     drop(file);
-    // Publishing the complete inode via hard_link is atomic and does not replace an existing path.
-    let published = fs::hard_link(&temporary, &path);
-    let _ = fs::remove_file(&temporary);
-    published.context("could not publish review; existing output is never overwritten")?;
+    publish(&temporary, &path, html.as_bytes(), &opts, |from, to| {
+        fs::hard_link(from, to)
+    })?;
     Ok(path)
+}
+
+/// Move the complete `temporary` file to `path` without replacing an existing path.
+fn publish(
+    temporary: &Path,
+    path: &Path,
+    html: &[u8],
+    opts: &fs::OpenOptions,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    // Publishing the complete inode via a hard link is atomic.
+    let linked = link(temporary, path);
+    let _ = fs::remove_file(temporary);
+    match linked {
+        Ok(()) => Ok(()),
+        // File systems without hard links (FAT32, exFAT): write the final name
+        // directly. create_new still never replaces an existing path; only on
+        // this path can a partly written report be visible for a moment.
+        Err(_) => {
+            let mut file = opts
+                .open(path)
+                .context("could not publish review; existing output is never overwritten")?;
+            if let Err(e) = file.write_all(html).and_then(|_| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(anyhow::Error::from(e).context("could not publish review"));
+            }
+            Ok(())
+        }
+    }
 }
 
 pub fn render(review: &Review) -> Result<String> {
@@ -363,4 +433,51 @@ pub fn render(review: &Review) -> Result<String> {
         .replace('<', "\\u003c")
         .replace('>', "\\u003e");
     Ok(include_str!("review.html").replace("/*REVIEW_DATA*/null", &json))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publish;
+    use std::{fs, io};
+
+    fn options() -> fs::OpenOptions {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        opts
+    }
+
+    #[test]
+    fn publishing_without_hard_links_writes_the_final_name_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (temporary, path) = (dir.path().join("r.html.partial"), dir.path().join("r.html"));
+        fs::write(&temporary, "synthetic review").unwrap();
+        publish(
+            &temporary,
+            &path,
+            b"synthetic review",
+            &options(),
+            |_, _| Err(io::Error::other("no hard links on this file system")),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "synthetic review");
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn publishing_without_hard_links_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let (temporary, path) = (dir.path().join("r.html.partial"), dir.path().join("r.html"));
+        fs::write(&temporary, "synthetic review").unwrap();
+        fs::write(&path, "earlier review").unwrap();
+        let result = publish(
+            &temporary,
+            &path,
+            b"synthetic review",
+            &options(),
+            |_, _| Err(io::Error::other("no hard links on this file system")),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "earlier review");
+        assert!(!temporary.exists());
+    }
 }

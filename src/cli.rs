@@ -583,7 +583,7 @@ fn run_scan(args: &ScanArgs) -> Result<u8> {
                     "NOTE: read an explicit --path through a linked directory; links in parent directories are followed (pass --show-paths to see where)".to_owned()
                 });
             }
-            scan::files_from_paths(&roots, &cwd, &loaded.config)?
+            scan::files_from_paths(&roots, &cwd)?
         } else {
             let paths = if let Some(list) = &args.files_from_list {
                 scan::files_from_list(list, &cwd, &scan_root)?
@@ -641,7 +641,13 @@ fn run_watch_add(args: &WatchAddArgs) -> Result<u8> {
         let text = String::from_utf8(bytes).map_err(|_| {
             anyhow::anyhow!("standard input is not valid UTF-8. Send the terms as UTF-8 text")
         })?;
-        terms.extend(text.lines().map(str::to_owned));
+        // Same as --path-from: a file saved as "UTF-8 with BOM" must not glue
+        // U+FEFF onto the first term, which would then never match. Stripped
+        // per line because several such files can be piped in one run.
+        terms.extend(
+            text.lines()
+                .map(|line| line.trim_start_matches('\u{feff}').to_owned()),
+        );
     }
     let cwd = std::env::current_dir()?;
     let repo_root = scan::repository_root(&cwd).unwrap_or_else(|_| cwd.clone());
