@@ -166,6 +166,32 @@ fn cli_reports_counts_without_values_and_requires_staged() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+#[test]
+fn nested_review_resolves_explicit_config_and_watchlist_from_invocation_directory() {
+    let tmp = repo();
+    let root = tmp.path();
+    ignore(root);
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(
+        nested.join("review-config.json"),
+        r#"{"watchlists":[{"type":"lines","path":"names.txt","label":"fixture"}]}"#,
+    )
+    .unwrap();
+    fs::write(nested.join("names.txt"), "SyntheticReviewNeedle\n").unwrap();
+    fs::write(root.join("sibling.txt"), "owner=SyntheticReviewNeedle\n").unwrap();
+    git(root, &["add", "sibling.txt"]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_doxguard"))
+        .current_dir(&nested)
+        .env("DOXGUARD_CONFIG", "review-config.json")
+        .args(["review", "--staged", "--strict"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 findings; 0 coverage skips"));
+}
+
 #[cfg(unix)]
 #[test]
 fn output_refuses_symlinks() {
@@ -306,6 +332,33 @@ fn no_findings_and_unscannable_blob_remain_distinct() {
     assert!(incomplete.findings.is_empty());
     assert_eq!(incomplete.coverage_skips, 1);
     assert!(!incomplete.warnings.is_empty());
+}
+
+#[test]
+fn staged_submodule_without_local_commit_does_not_abort_review() {
+    let tmp = repo();
+    let root = tmp.path();
+    let oid = git(root, &["hash-object", "review-config.json"]).stdout;
+    let missing_commit = "1".repeat(std::str::from_utf8(&oid).unwrap().trim().len());
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{missing_commit},module"),
+        ],
+    );
+    fs::write(root.join("fixture.txt"), "value=192.168.50.9\n").unwrap();
+    git(root, &["add", "fixture.txt"]);
+
+    let review = collect(root);
+    assert_eq!(review.coverage_skips, 1);
+    assert!(review.warnings.iter().any(|warning| {
+        warning.contains("module") && warning.contains("non-regular staged entry")
+    }));
+    assert_eq!(review.findings.len(), 1);
+    assert_eq!(review.findings[0].hit.file, "fixture.txt");
 }
 
 #[cfg(windows)]
