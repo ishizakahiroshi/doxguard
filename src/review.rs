@@ -79,6 +79,15 @@ fn fields(bytes: &[u8]) -> Result<Vec<&str>> {
 }
 
 pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<Review> {
+    collect_from(cwd, cwd, config_path, strict)
+}
+
+pub(crate) fn collect_from(
+    cwd: &Path,
+    invocation_cwd: &Path,
+    config_path: Option<&Path>,
+    strict: bool,
+) -> Result<Review> {
     let before = git(cwd, &["ls-files", "--stage", "-z"])?;
     let head = Command::new(scan::git_program()?)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -118,22 +127,30 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
             paths.push(path.to_owned());
         }
     }
-    let mut loaded = config::load(cwd, config_path)?;
+    let explicit_config = config_path.is_some()
+        || std::env::var_os("DOXGUARD_CONFIG").is_some_and(|value| !value.is_empty());
+    let mut loaded = config::load_from(invocation_cwd, cwd, config_path)?;
     if strict {
         loaded.config.apply_strict();
     }
-    let words = watchlist::load(&loaded.config, cwd, &process_env())?;
+    let watchlist_root = if explicit_config { invocation_cwd } else { cwd };
+    let words = watchlist::load(&loaded.config, watchlist_root, &process_env())?;
     let patterns = patterns::build(&loaded.config)?;
     let mut contents = BTreeMap::new();
     for path in &paths {
         let (mode, oid) = entries
             .get(path)
             .context("changed file missing from snapshot")?;
+        if mode != "100644" && mode != "100755" {
+            contents.insert(
+                path.clone(),
+                ContentLoad::CoverageSkip("non-regular staged entry"),
+            );
+            continue;
+        }
         let size = git(cwd, &["cat-file", "-s", oid])?;
         let size: u64 = std::str::from_utf8(&size)?.trim().parse()?;
-        let content = if mode != "100644" && mode != "100755" {
-            ContentLoad::CoverageSkip("non-regular staged entry")
-        } else if size
+        let content = if size
             > loaded
                 .config
                 .max_file_size

@@ -10,6 +10,10 @@ doxguard review --staged --strict
 doxguard review --staged --config doxguard.local.json --strict
 ```
 
+When a config is selected with `--config` or `DOXGUARD_CONFIG`, relative config
+and watchlist paths are resolved from the directory where you run the command,
+just as with `scan`.
+
 Open the reported HTML file locally. It shows detected values, file and line,
 staged context, detection reasons and whether Git reports the line as added or
 existing. Unstaged edits are not used. Rename classification follows Git's rename

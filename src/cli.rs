@@ -706,19 +706,13 @@ fn try_run(cli: Cli) -> Result<u8> {
         Command::Scan(args) => run_scan(&args),
         Command::Review(args) => {
             let cwd = std::env::current_dir()?;
-            let config = args.config.as_ref().map(|path| {
-                if path.is_absolute() {
-                    path.clone()
-                } else {
-                    cwd.join(path)
-                }
-            });
             let dir = crate::review::destination(&cwd)?;
             let root = dir
                 .parent()
                 .and_then(|p| p.parent())
                 .ok_or_else(|| anyhow::anyhow!("invalid review directory"))?;
-            let review = crate::review::collect(root, config.as_deref(), args.strict)?;
+            let review =
+                crate::review::collect_from(root, &cwd, args.config.as_deref(), args.strict)?;
             // No finding values or context are written to terminal output.
             let path = crate::review::write(&dir, &review)?;
             println!(
