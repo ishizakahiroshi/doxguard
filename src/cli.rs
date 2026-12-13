@@ -268,10 +268,20 @@ fn text_report(result: &ScanResult) -> String {
             result.scanned, result.watchlist_needles, result.structural_patterns
         );
     }
-    let mut output = format!(
-        "BLOCKED: doxguard detected {} match(es).\n{summary}\n",
-        result.hits.len()
-    );
+    let mut output = if result.coverage_skips > 0 {
+        format!(
+            "BLOCKED: doxguard detected {} match(es), and skipped {} file(s) that could not be scanned (scanned {} of {} files).\n{summary}\n",
+            result.hits.len(),
+            result.coverage_skips,
+            result.scanned,
+            result.total_files
+        )
+    } else {
+        format!(
+            "BLOCKED: doxguard detected {} match(es).\n{summary}\n",
+            result.hits.len()
+        )
+    };
     for hit in &result.hits {
         if let Some(oid) = &hit.blob_oid {
             output.push_str(&format!("history blob: {oid}\n"));
@@ -1309,5 +1319,52 @@ mod redaction_tests {
         let shown = report_result(&input, true);
         assert_eq!(shown.hits, input.hits);
         assert_eq!(shown.warnings, input.warnings);
+    }
+
+    #[test]
+    fn text_report_covers_ok_blocked_incomplete_and_both() {
+        let base_result =
+            |hits: Vec<ScanHit>, coverage_skips: usize, scanned: usize, total: usize| ScanResult {
+                watchlist_statistics: Default::default(),
+                baseline_applied: false,
+                baseline_suppressed_hits: 0,
+                mode: ScanMode::Paths,
+                scanned,
+                total_files: total,
+                exempt_or_skipped: 0,
+                coverage_skips,
+                watchlist_needles: 1,
+                structural_patterns: 2,
+                hits,
+                warnings: Vec::new(),
+            };
+        let sample_hit = || ScanHit {
+            blob_oid: None,
+            file: "sample.txt".to_owned(),
+            line_number: 3,
+            matched: "[redacted]".to_owned(),
+            variable: Some("SYNTHETIC_VAR".to_owned()),
+            source: "synthetic".to_owned(),
+            kind: HitKind::Watchlist,
+            suggestion: "replace value".to_owned(),
+        };
+
+        let ok = super::text_report(&base_result(Vec::new(), 0, 4, 4));
+        assert!(ok.starts_with("OK: doxguard passed (scanned 4 files;"));
+
+        let incomplete = super::text_report(&base_result(Vec::new(), 2, 2, 4));
+        assert!(incomplete.starts_with(
+            "INCOMPLETE: doxguard skipped 2 file(s) that could not be scanned (scanned 2 of 4 files)."
+        ));
+
+        let blocked_only = super::text_report(&base_result(vec![sample_hit()], 0, 4, 4));
+        assert!(blocked_only.starts_with("BLOCKED: doxguard detected 1 match(es).\n"));
+        assert!(!blocked_only.contains("could not be scanned"));
+
+        let blocked_and_incomplete = super::text_report(&base_result(vec![sample_hit()], 2, 3, 5));
+        assert!(blocked_and_incomplete.starts_with(
+            "BLOCKED: doxguard detected 1 match(es), and skipped 2 file(s) that could not be scanned (scanned 3 of 5 files).\n"
+        ));
+        assert!(blocked_and_incomplete.contains("sample.txt:3"));
     }
 }
