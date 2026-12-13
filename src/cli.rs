@@ -1323,8 +1323,8 @@ mod redaction_tests {
 
     #[test]
     fn text_report_covers_ok_blocked_incomplete_and_both() {
-        let base_result = |hits: Vec<ScanHit>, coverage_skips: usize, scanned: usize, total: usize| {
-            ScanResult {
+        let base_result =
+            |hits: Vec<ScanHit>, coverage_skips: usize, scanned: usize, total: usize| ScanResult {
                 watchlist_statistics: Default::default(),
                 baseline_applied: false,
                 baseline_suppressed_hits: 0,
@@ -1337,8 +1337,7 @@ mod redaction_tests {
                 structural_patterns: 2,
                 hits,
                 warnings: Vec::new(),
-            }
-        };
+            };
         let sample_hit = || ScanHit {
             blob_oid: None,
             file: "sample.txt".to_owned(),
