@@ -4,9 +4,12 @@ All notable changes to doxguard are documented here.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
 ### Added
 
 - File and directory names are matched against the watchlist in every scan mode and in `review`, so a private name in a path blocks the gate even when the content is clean or is never read (binaries, exempt files). A name hit has line number `0` and a `source` starting with `path: `; JSON consumers must accept line `0`. `allow.names` and `noise.shortNeedleMaxLength` apply; with `noise.stagedAddedLinesOnly`, a name hit is suppressed as an existing finding when every directory or file name in the path that holds the word is already in `HEAD`, so adding a file to a directory whose name is already in `HEAD` does not newly block. Only occurrences that would be a hit on their own count, so a short word inside a longer word does not make a name new. / ファイル名・フォルダ名も、すべてのモードと `review` で監視語と照合するようにしました。本文に問題が無くても、また本文を読まないファイル（バイナリ・免除したファイル）でも、パスに私的な名前があれば止まります。名前での検出は行番号 `0`、`source` は `path: ` で始まります。JSON を読む道具は行 `0` を受け付ける必要があります。`allow.names` と `noise.shortNeedleMaxLength` を当て、`noise.stagedAddedLinesOnly` のときは、パスのうち監視語を含むフォルダ名・ファイル名がすべて `HEAD` に既にあれば既存の検出として除きます。`HEAD` に既にある名前のフォルダへファイルを足しても新しくは止まりません。それだけで検出になる出現だけを数えるので、長い語の中にある短い語では名前が新しいとはみなしません。
+- `allow.namesInPaths` allows one watchlist term only inside the listed repository-relative files or directories (trailing `/`), with a required `reason`. Inside those places only that term's hits are dropped, in contents, file and directory names, `--history` and `review`; the term still blocks everywhere else, and other terms (including a longer term that contains it) still block there. Reports count the dropped hits (`scoped_allowed_hits` in JSON, one summary line in text) without showing them, an entry whose term is not loaded is named by its number in a warning (skipped when no watchlist term is loaded, as in CI), and errors for a bad entry name its number and field, never its values. Keep the entries in a local config, like the watchlist. / `allow.namesInPaths` で、監視語 1 つを、書き出したリポジトリから見たファイルかフォルダ（末尾が `/`）の中だけで許せるようにしました。理由（`reason`）は必須です。その場所の中で外すのはその語の当たりだけで、本文・ファイル名とフォルダ名・`--history`・`review` のどれでも同じです。同じ語はほかの場所で止まり続け、別の監視語（その語を含む長い語も）はその場所でも止まります。外した数は値を出さずに数え（JSON の `scoped_allowed_hits`、文字の要約の 1 行）、読み込んだ監視語に無い登録は番号だけを警告に出します（CI のように監視語を 1 つも読み込んでいないときは出しません）。登録の誤りも、何番目のどの項目かだけを示し、値は出しません。登録は監視語と同じく手元の設定に置いてください。
 
 ### Changed
 

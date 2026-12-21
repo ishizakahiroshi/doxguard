@@ -221,6 +221,62 @@ pub struct AllowConfig {
     /// Ignore every inline allow directive, including scoped tokens.
     #[serde(rename = "disallowInlineAllow")]
     pub disallow_inline_allow: bool,
+    /// Allow one watchlist term only inside the listed paths. The term still blocks
+    /// everywhere else, and other terms still block inside those paths.
+    #[serde(rename = "namesInPaths", deserialize_with = "list_without_echo")]
+    pub names_in_paths: Vec<NameInPathsAllow>,
+}
+
+/// One `allow.namesInPaths` entry: a watchlist term, the repository-relative files or
+/// directories (trailing `/`) where it may appear, and why.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameInPathsAllow {
+    pub name: String,
+    #[serde(deserialize_with = "list_without_echo")]
+    pub paths: Vec<String>,
+    pub reason: String,
+}
+
+/// Read a JSON array, but do not echo a string given in its place: serde's own
+/// `invalid type: string "..."` error would print a watchlist term or a location.
+fn list_without_echo<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ListVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ListVisitor<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                items.push(item);
+            }
+            Ok(items)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Err(E::invalid_type(
+                serde::de::Unexpected::Other("string"),
+                &self,
+            ))
+        }
+    }
+
+    // `deserialize_any`, not `deserialize_seq`: for a non-array value serde_json's
+    // `deserialize_seq` builds the error itself, string included, and never asks
+    // the visitor.
+    deserializer.deserialize_any(ListVisitor(std::marker::PhantomData))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -296,6 +352,7 @@ impl Default for Config {
                 ],
                 disallow_bare_allow: false,
                 disallow_inline_allow: false,
+                names_in_paths: Vec::new(),
                 domains: Vec::new(),
                 ipv4: Vec::new(),
                 private_repos: Vec::new(),
@@ -343,22 +400,37 @@ impl Config {
             bail!("maxFileSize must be at least 1");
         }
         for exempt in &self.exempt_paths {
-            let trimmed = exempt.trim();
-            let normalized = trimmed.replace('\\', "/");
-            let normalized = normalized.trim_end_matches('/');
-            let drive_absolute = normalized
-                .as_bytes()
-                .get(1)
-                .is_some_and(|separator| *separator == b':');
-            if normalized.is_empty()
-                || normalized.starts_with('/')
-                || drive_absolute
-                || normalized
-                    .split('/')
-                    .any(|component| component.is_empty() || component == "." || component == "..")
-            {
+            if !is_repository_relative_path(exempt) {
                 bail!(
                     "exemptPaths entries must be repository-relative files or directories without `.` or `..` components (got {exempt:?})"
+                );
+            }
+        }
+        // Name the entry and the field only: the values are watchlist terms and the
+        // places where they appear, which must not reach terminals or CI logs.
+        for (index, entry) in self.allow.names_in_paths.iter().enumerate() {
+            let number = index + 1;
+            if entry.name.trim().is_empty() {
+                bail!("allow.namesInPaths entry #{number}: `name` must not be empty");
+            }
+            if entry.paths.is_empty() {
+                bail!(
+                    "allow.namesInPaths entry #{number}: `paths` must list at least one file or directory"
+                );
+            }
+            if let Some(position) = entry
+                .paths
+                .iter()
+                .position(|path| !is_repository_relative_path(path))
+            {
+                bail!(
+                    "allow.namesInPaths entry #{number}: path #{} must be a repository-relative file or directory without `.` or `..` components",
+                    position + 1
+                );
+            }
+            if entry.reason.trim().is_empty() {
+                bail!(
+                    "allow.namesInPaths entry #{number}: `reason` must say why the name may appear in these paths"
                 );
             }
         }
@@ -439,6 +511,23 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// A repository-relative file, or a directory with a trailing `/`, without `.` or `..`
+/// components. Shared by `exemptPaths` and `allow.namesInPaths`.
+fn is_repository_relative_path(entry: &str) -> bool {
+    let normalized = entry.trim().replace('\\', "/");
+    let normalized = normalized.trim_end_matches('/');
+    let drive_absolute = normalized
+        .as_bytes()
+        .get(1)
+        .is_some_and(|separator| *separator == b':');
+    !(normalized.is_empty()
+        || normalized.starts_with('/')
+        || drive_absolute
+        || normalized
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == ".."))
 }
 
 fn is_multi_label_domain(domain: &str) -> bool {

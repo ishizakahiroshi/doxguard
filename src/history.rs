@@ -301,20 +301,38 @@ pub fn scan_history(
     let mut targets: Vec<_> = targets.into_iter().collect();
     targets.sort();
     let mut hits = Vec::new();
+    let mut scoped_allowed_hits = 0usize;
     // Each distinct name once, with the first blob found under it, whatever the
     // entry is (file, link or gitlink): the name itself is in the history.
+    // The `allow.namesInPaths` terms allowed at a name are built once per name
+    // and kept, for the content below, only when there are any.
     let mut names = HashSet::new();
+    let mut scoped_at: HashMap<String, HashSet<String>> = HashMap::new();
     for (path, oid, _) in &targets {
         if path == UNNAMED_BLOB || !names.insert(path.as_str()) {
             continue;
         }
-        for hit in path_watchlist_hits(path, path, Some(oid), matcher, config) {
+        let scoped = scoped_allowed_names(path, cwd, config);
+        for hit in path_watchlist_hits(
+            path,
+            path,
+            Some(oid),
+            matcher,
+            config,
+            &scoped,
+            &mut scoped_allowed_hits,
+        ) {
             if hits.len() >= HIT_LIMIT {
                 bail!("history exceeds 100000 findings");
             }
             hits.push(hit);
         }
+        if !scoped.is_empty() {
+            scoped_at.insert(path.clone(), scoped);
+        }
     }
+    // A blob no tree names (`UNNAMED_BLOB`) has no place, so nothing is allowed there.
+    let none_allowed = HashSet::new();
     let mut scanned = 0;
     let mut coverage_skips = 0;
     let mut blob_bytes = 0u64;
@@ -373,6 +391,7 @@ pub fn scan_history(
             }
         };
         scanned += 1;
+        let scoped = scoped_at.get(&path).unwrap_or(&none_allowed);
         for (index, line) in content.lines().enumerate() {
             let directives = LineDirectives::new(line, config);
             if kind.wants_watchlist() {
@@ -384,7 +403,9 @@ pub fn scan_history(
                 for (item, span) in matcher
                     .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
                 {
-                    if directives.allows(&item.needle) {
+                    if directives.allows(&item.needle)
+                        || !keep_unless_scoped(&item.needle, scoped, &mut scoped_allowed_hits)
+                    {
                         continue;
                     }
                     if hits.len() >= HIT_LIMIT {
@@ -438,10 +459,12 @@ pub fn scan_history(
             }
         }
     }
+    warnings.extend(stale_scoped_allow_warning(config, matcher));
     Ok(ScanResult {
         watchlist_statistics: matcher.statistics().clone(),
         baseline_applied: false,
         baseline_suppressed_hits: 0,
+        scoped_allowed_hits,
         mode: ScanMode::History,
         scanned,
         total_files,

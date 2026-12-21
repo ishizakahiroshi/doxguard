@@ -246,7 +246,7 @@ fn json_report(result: &ScanResult) -> Result<String> {
 fn text_report(result: &ScanResult) -> String {
     let statistics = &result.watchlist_statistics;
     let summary = format!(
-        "Watchlist candidates: {}; loaded: {}; excluded: too_short={}, short_kana={}, allow_listed={}, duplicate={}\nBaseline applied: {}; suppressed hits: {}\n",
+        "Watchlist candidates: {}; loaded: {}; excluded: too_short={}, short_kana={}, allow_listed={}, duplicate={}\nBaseline applied: {}; suppressed hits: {}\nAllowed in their paths (allow.namesInPaths): {} hit(s)\n",
         statistics.candidates,
         statistics.loaded,
         statistics.too_short,
@@ -254,7 +254,8 @@ fn text_report(result: &ScanResult) -> String {
         statistics.allow_listed,
         statistics.duplicate,
         result.baseline_applied,
-        result.baseline_suppressed_hits
+        result.baseline_suppressed_hits,
+        result.scoped_allowed_hits
     );
     if result.hits.is_empty() {
         if result.coverage_skips > 0 {
@@ -1157,6 +1158,7 @@ mod redaction_tests {
                 watchlist_statistics: Default::default(),
                 baseline_applied: false,
                 baseline_suppressed_hits: 0,
+                scoped_allowed_hits: 0,
                 mode: ScanMode::Paths,
                 scanned: 1,
                 total_files: 1,
@@ -1296,6 +1298,7 @@ mod redaction_tests {
             watchlist_statistics: Default::default(),
             baseline_applied: false,
             baseline_suppressed_hits: 0,
+            scoped_allowed_hits: 0,
             mode: ScanMode::Paths,
             scanned: 1,
             total_files: 1,
@@ -1328,6 +1331,7 @@ mod redaction_tests {
                 watchlist_statistics: Default::default(),
                 baseline_applied: false,
                 baseline_suppressed_hits: 0,
+                scoped_allowed_hits: 0,
                 mode: ScanMode::Paths,
                 scanned,
                 total_files: total,

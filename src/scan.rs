@@ -62,6 +62,8 @@ pub struct ScanResult {
     pub watchlist_statistics: WatchlistStatistics,
     pub baseline_applied: bool,
     pub baseline_suppressed_hits: usize,
+    /// Watchlist hits dropped because `allow.namesInPaths` allows their term in that place.
+    pub scoped_allowed_hits: usize,
     pub mode: ScanMode,
     pub scanned: usize,
     #[serde(rename = "total_files")]
@@ -463,7 +465,8 @@ impl From<String> for ScanTarget {
 pub const PATH_SOURCE_PREFIX: &str = "path: ";
 
 /// Watchlist hits in a target's `name`, reported at line 0. Inline directives
-/// do not apply (a path has no line to carry one); `allow.names` and the short
+/// do not apply (a path has no line to carry one); `allow.names`,
+/// `allow.namesInPaths` (`scoped`, counted in `scoped_allowed`) and the short
 /// needle boundary apply exactly as they do to content.
 fn path_watchlist_hits(
     name: &str,
@@ -471,11 +474,21 @@ fn path_watchlist_hits(
     blob_oid: Option<&str>,
     matcher: &WatchlistMatcher,
     config: &Config,
+    scoped: &HashSet<String>,
+    scoped_allowed: &mut usize,
 ) -> Vec<ScanHit> {
-    path_watchlist_spans(name, file, blob_oid, matcher, config)
-        .into_iter()
-        .map(|(_, hit)| hit)
-        .collect()
+    path_watchlist_spans(
+        name,
+        file,
+        blob_oid,
+        matcher,
+        config,
+        scoped,
+        scoped_allowed,
+    )
+    .into_iter()
+    .map(|(_, hit)| hit)
+    .collect()
 }
 
 /// Like [`path_watchlist_hits`], with every part of the (slash-separated) name
@@ -488,6 +501,8 @@ fn path_watchlist_spans(
     blob_oid: Option<&str>,
     matcher: &WatchlistMatcher,
     config: &Config,
+    scoped: &HashSet<String>,
+    scoped_allowed: &mut usize,
 ) -> Vec<(Vec<String>, ScanHit)> {
     if name.is_empty() {
         return Vec::new();
@@ -500,6 +515,7 @@ fn path_watchlist_spans(
     };
     matcher
         .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
+        .filter(|(item, _)| keep_unless_scoped(&item.needle, scoped, scoped_allowed))
         .map(|(item, span)| {
             let parts = occurrence_parts(&name, &haystack, &item.needle, matcher, config);
             let hit = ScanHit {
@@ -1106,14 +1122,87 @@ fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eli
 }
 
 fn configured_path_exempt(path: &str, cwd: &Path, config: &Config) -> bool {
-    let relative = Path::new(path)
-        .strip_prefix(cwd)
-        .ok()
-        .and_then(Path::to_str);
-    config.exempt_paths.iter().any(|exempt| {
-        path_is_exempt(path, exempt)
-            || relative.is_some_and(|relative| path_is_exempt(relative, exempt))
-    })
+    config
+        .exempt_paths
+        .iter()
+        .any(|exempt| in_configured_place(path, cwd, exempt))
+}
+
+/// Whether `path` is a configured file or lies in a configured directory (trailing
+/// `/`), judged on the path as given and, for `--path` targets under `cwd`, on the
+/// part below `cwd`.
+fn in_configured_place(path: &str, cwd: &Path, place: &str) -> bool {
+    path_is_exempt(path, place)
+        || Path::new(path)
+            .strip_prefix(cwd)
+            .ok()
+            .and_then(Path::to_str)
+            .is_some_and(|relative| path_is_exempt(relative, place))
+}
+
+/// The `allow.namesInPaths` terms, normalized like loaded needles, whose places hold
+/// `path`. Built once per file; a watchlist hit on one of them is dropped there.
+fn scoped_allowed_names(path: &str, cwd: &Path, config: &Config) -> HashSet<String> {
+    config
+        .allow
+        .names_in_paths
+        .iter()
+        .filter(|entry| {
+            entry
+                .paths
+                .iter()
+                .any(|place| in_configured_place(path, cwd, place))
+        })
+        .map(|entry| {
+            crate::watchlist::normalize_needle(
+                entry.name.trim(),
+                config.noise.ascii_case_insensitive,
+            )
+        })
+        .collect()
+}
+
+/// False (drop the hit, and count it) when `allow.namesInPaths` allows `needle` here.
+fn keep_unless_scoped(needle: &str, scoped: &HashSet<String>, scoped_allowed: &mut usize) -> bool {
+    if scoped.contains(needle) {
+        *scoped_allowed += 1;
+        false
+    } else {
+        true
+    }
+}
+
+/// Name, by number only, the `allow.namesInPaths` entries whose term is not a loaded
+/// needle, so they allow nothing. Silent when no needle is loaded at all (a CI run
+/// without the private watchlist), where every entry would be named.
+fn stale_scoped_allow_warning(config: &Config, matcher: &WatchlistMatcher) -> Option<String> {
+    if matcher.is_empty() {
+        return None;
+    }
+    let stale: Vec<String> = config
+        .allow
+        .names_in_paths
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            !matcher.contains_needle(&crate::watchlist::normalize_needle(
+                entry.name.trim(),
+                config.noise.ascii_case_insensitive,
+            ))
+        })
+        .map(|(index, _)| format!("#{}", index + 1))
+        .collect();
+    match stale.len() {
+        0 => None,
+        1 => Some(format!(
+            "WARN: allow.namesInPaths entry {} names no loaded watchlist term, so it allows nothing. Fix its name or remove it",
+            stale[0]
+        )),
+        _ => Some(format!(
+            "WARN: allow.namesInPaths entries {} name no loaded watchlist term, so they allow nothing. Fix their names or remove them",
+            stale.join(", ")
+        )),
+    }
 }
 
 /// Size-probe every staged blob with a single `git cat-file --batch-check` instead
@@ -1477,6 +1566,7 @@ impl<'a> LineKeys<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn watchlist_hits(
     line: &str,
     keys: &LineKeys<'_>,
@@ -1485,6 +1575,8 @@ fn watchlist_hits(
     line_number: usize,
     matcher: &WatchlistMatcher,
     config: &Config,
+    scoped: &HashSet<String>,
+    scoped_allowed: &mut usize,
 ) -> Vec<ScanHit> {
     let haystack = if config.noise.ascii_case_insensitive {
         line.to_ascii_lowercase()
@@ -1494,6 +1586,7 @@ fn watchlist_hits(
     matcher
         .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
         .filter(|(item, _)| !directives.allows(&item.needle))
+        .filter(|(item, _)| keep_unless_scoped(&item.needle, scoped, scoped_allowed))
         .map(|(item, span)| ScanHit {
             blob_oid: None,
             file: file.to_owned(),
@@ -1512,6 +1605,8 @@ fn watchlist_hits(
 struct FileScanOutcome {
     hits: Vec<ScanHit>,
     coverage_skip: Option<&'static str>,
+    /// Content hits dropped by `allow.namesInPaths`.
+    scoped_allowed: usize,
 }
 
 /// Everything a single file scan needs beyond its own path and scan kind.
@@ -1529,12 +1624,14 @@ fn scan_file(
     context: &ScanContext<'_>,
     target: &ScanTarget,
     kind: ScanKind,
+    scoped: &HashSet<String>,
 ) -> Result<FileScanOutcome> {
     let (path, display) = (target.path.as_str(), target.display.as_str());
     let config = context.config;
     let matcher = context.matcher;
     let patterns = context.patterns;
     let mut hits = Vec::new();
+    let mut scoped_allowed = 0usize;
     let mut on_line = |line_number: usize, line: &str| {
         let directives = LineDirectives::new(line, config);
         let keys = LineKeys::new(line);
@@ -1547,6 +1644,8 @@ fn scan_file(
                 line_number,
                 matcher,
                 config,
+                scoped,
+                &mut scoped_allowed,
             ));
         }
         if !kind.wants_structural() {
@@ -1597,14 +1696,17 @@ fn scan_file(
         LineRead::Complete => FileScanOutcome {
             hits,
             coverage_skip: None,
+            scoped_allowed,
         },
         LineRead::Partial(reason) => FileScanOutcome {
             hits,
             coverage_skip: Some(reason),
+            scoped_allowed,
         },
         LineRead::Skipped(reason) => FileScanOutcome {
             hits: Vec::new(),
             coverage_skip: Some(reason),
+            scoped_allowed: 0,
         },
     })
 }
@@ -1682,22 +1784,27 @@ fn scan_targets_inner(
     let total_files = targets.len();
     let mut warnings = warnings;
     let mut coverage_skips = 0usize;
-    let mut files: Vec<(ScanTarget, ScanKind)> = Vec::new();
+    let mut scoped_allowed_hits = 0usize;
+    // Each file keeps the `allow.namesInPaths` terms allowed at its place.
+    let mut files: Vec<(ScanTarget, ScanKind, HashSet<String>)> = Vec::new();
     // File and directory names are matched for every target, including ones
     // whose content is skipped (binaries, lockfiles, exemptions, coverage skips).
     // Each name hit carries the parts of the path that hold its word (a
     // directory or the file name), which the staged baseline looks up in HEAD.
     let mut path_hits: Vec<(Vec<String>, ScanHit)> = Vec::new();
     for target in targets {
+        let scoped = scoped_allowed_names(&target.path, cwd, config);
         path_hits.extend(path_watchlist_spans(
             &target.name,
             &target.display,
             None,
             matcher,
             config,
+            &scoped,
+            &mut scoped_allowed_hits,
         ));
         match classify_path(&target.path, cwd, config, mode) {
-            Eligibility::Scan(kind) => files.push((target, kind)),
+            Eligibility::Scan(kind) => files.push((target, kind, scoped)),
             Eligibility::QuietSkip => {}
             Eligibility::CoverageSkip(reason) => {
                 coverage_skips += 1;
@@ -1710,7 +1817,7 @@ fn scan_targets_inner(
     let staged_sizes = if mode == ScanMode::Staged && snapshot.is_none() && !files.is_empty() {
         let staged: Vec<String> = files
             .iter()
-            .map(|(target, _)| target.path.clone())
+            .map(|(target, _, _)| target.path.clone())
             .collect();
         staged_blob_sizes(&staged, cwd)
     } else {
@@ -1728,23 +1835,24 @@ fn scan_targets_inner(
     let outcomes: Result<Vec<FileScanOutcome>> = if files.len() <= 4 {
         files
             .iter()
-            .map(|(target, kind)| scan_file(&context, target, *kind))
+            .map(|(target, kind, scoped)| scan_file(&context, target, *kind, scoped))
             .collect()
     } else {
         files
             .par_iter()
-            .map(|(target, kind)| scan_file(&context, target, *kind))
+            .map(|(target, kind, scoped)| scan_file(&context, target, *kind, scoped))
             .collect()
     };
     let mut hits = Vec::new();
     let mut scanned = 0usize;
-    for ((target, _kind), outcome) in files.iter().zip(outcomes?) {
+    for ((target, _kind, _), outcome) in files.iter().zip(outcomes?) {
         if let Some(reason) = outcome.coverage_skip {
             coverage_skips += 1;
             warnings.push(format!("WARN: skipped {} ({reason})", target.display));
         } else {
             scanned += 1;
         }
+        scoped_allowed_hits += outcome.scoped_allowed;
         hits.extend(outcome.hits);
     }
     if coverage_skips > 0 {
@@ -1757,7 +1865,7 @@ fn scan_targets_inner(
     if baseline_applied {
         let mut added = HashMap::new();
         // Validate every scanned file, even when no hit happened to be found.
-        for (target, _) in &files {
+        for (target, _, _) in &files {
             added.insert(
                 target.display.clone(),
                 staged_added_lines(&target.path, cwd)?,
@@ -1787,10 +1895,12 @@ fn scan_targets_inner(
     }
     found.append(&mut hits);
     let hits = found;
+    warnings.extend(stale_scoped_allow_warning(config, matcher));
     Ok(ScanResult {
         watchlist_statistics: matcher.statistics().clone(),
         baseline_applied,
         baseline_suppressed_hits,
+        scoped_allowed_hits,
         mode,
         scanned,
         total_files,

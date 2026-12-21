@@ -99,7 +99,7 @@ npm install doxguard && npm rebuild doxguard
 
 or use npm 11 or later.
 
-Supported v0.3.1 targets:
+Supported v0.4.0 targets:
 
 - Windows x64 and ARM64
 - Linux x64 and ARM64
@@ -198,7 +198,8 @@ running `--path <name>` from inside your home folder reports that folder name).
 File and directory names are checked against the watchlist too, in every mode, so a
 private name in a path blocks even when the file's content is clean (or is never read,
 such as a binary or an exempt file). Only the watchlist applies to names, with
-`allow.names` and `noise.shortNeedleMaxLength` as for content; inline directives do not.
+`allow.names`, `allow.namesInPaths` and `noise.shortNeedleMaxLength` as for content; inline
+directives do not.
 The name checked is the repository-relative path; for `--path` it is the path below the
 working directory, or for a root outside it only the part found below that root, so
 the location you scan from is never matched. A name hit is reported with line number
@@ -350,6 +351,46 @@ RFC1918 check too. Enabling `structural.ipv4` replaces the RFC1918-only pattern 
 the broader check, so each IP is reported once. Explicitly allow only intentionally
 public values, and keep private allowlists outside version control.
 
+## Allowing a term only in named places
+
+Some files must publish a word that is also on your watchlist, such as a public figure whose
+surname matches a family name. `allow.names` would drop the term everywhere, and an inline
+`doxguard: allow WORD` writes the word into the published file next to the value (and needs at
+least 4 characters). `allow.namesInPaths` allows one term only inside the files or directories
+you list:
+
+```json
+{
+  "allow": {
+    "namesInPaths": [
+      {
+        "name": "Person A",
+        "paths": ["site/articles/public-interview/", "docs/press.md"],
+        "reason": "Public figure quoted in a published interview"
+      }
+    ]
+  }
+}
+```
+
+- `name` is one watchlist term as the scan reports it (`--show-matches` shows it), compared with
+  the same ASCII case rule as the watchlist (`noise.asciiCaseInsensitive`).
+- `paths` are repository-relative files, or directories ending in `/`, checked like
+  `exemptPaths`: absolute paths and `.` / `..` components are rejected. For `--path` scans they
+  are compared with the path below the working directory.
+- `reason` is required: say why the term may appear there.
+- Inside those places only that term's hits are dropped, in contents, in file and directory
+  names, in `--history` and in `review`. The term still blocks everywhere else, and other terms,
+  including a longer term that contains it, still block inside those places.
+- Reports count the dropped hits without showing them: `scoped_allowed_hits` in JSON and
+  `Allowed in their paths (allow.namesInPaths): N hit(s)` in text. An entry whose term is not a
+  loaded watchlist term allows nothing and is named by its number in a warning; the warning is
+  skipped when no watchlist term is loaded at all, as in CI.
+- An error in an entry names its number and field, never its values.
+
+Keep these entries in a local config (`DOXGUARD_CONFIG` or `--config`), like the watchlist
+itself: a committed config would publish which words you watch for.
+
 ## Inline exceptions
 
 Use an exception only when the value is intentionally public:
@@ -395,6 +436,11 @@ pre-commitは `.git` 内に保存したネイティブバイナリを直接起�
 Node・npm・Cargoの起動待ちは発生しません。watchlistは手元から出ず、CIでは構造パターンだけが
 動作します。APIキーを検知するgitleaks等とは競合せず、補完関係です。構造検査のメールでは、
 `icon@2x.png` のような `@2x` 形式の画像名は対象外です。
+
+公開してよい場所が決まっている語は、`allow.namesInPaths` で「監視語 1 つ」と「場所（ファイル、
+または末尾が `/` のフォルダ）」の組と理由を書くと、その場所の中のその語の当たりだけが外れます。
+同じ語はほかの場所で止まり続け、別の監視語はその場所でも止まります。外した数は値を出さずに
+数えます。組は監視語と同じく、手元の設定（`DOXGUARD_CONFIG`）に置いてください。
 
 ## Development
 

@@ -67,6 +67,11 @@ impl WatchlistMatcher {
         self.items.is_empty()
     }
 
+    /// Whether `needle` (normalized like a loaded needle) is one of the loaded needles.
+    pub fn contains_needle(&self, needle: &str) -> bool {
+        self.items.iter().any(|item| item.needle == needle)
+    }
+
     pub fn matches<'a>(&'a self, line: &'a str) -> impl Iterator<Item = &'a WatchlistItem> {
         self.matches_spanned(line).map(|(item, _)| item)
     }

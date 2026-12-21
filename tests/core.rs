@@ -611,6 +611,62 @@ fn config_rejects_unknown_watchlist_fields_and_unsafe_exempt_paths() {
 }
 
 #[test]
+fn config_validates_names_in_paths_entries_by_number_only() {
+    let parse = |entry: serde_json::Value| {
+        serde_json::from_value::<Config>(serde_json::json!({"allow": {"namesInPaths": [
+            {"name": "Person A", "paths": ["docs/one.md"], "reason": "public"},
+            entry
+        ]}}))
+    };
+    let valid = parse(serde_json::json!(
+        {"name": "Person B", "paths": ["docs/", "notes/two.md"], "reason": "public"}
+    ))
+    .unwrap();
+    valid.validate().unwrap();
+    assert_eq!(valid.allow.names_in_paths.len(), 2);
+    assert_eq!(
+        valid.allow.names_in_paths[1].paths,
+        ["docs/", "notes/two.md"]
+    );
+
+    for (entry, expected) in [
+        (
+            serde_json::json!({"name": " ", "paths": ["docs/"], "reason": "public"}),
+            "entry #2: `name`",
+        ),
+        (
+            serde_json::json!({"name": "Person B", "paths": [], "reason": "public"}),
+            "entry #2: `paths`",
+        ),
+        (
+            serde_json::json!({"name": "Person B", "paths": ["docs/"], "reason": ""}),
+            "entry #2: `reason`",
+        ),
+        (
+            serde_json::json!({"name": "Person B", "paths": ["docs/", "./docs/"], "reason": "public"}),
+            "entry #2: path #2",
+        ),
+    ] {
+        let error = parse(entry.clone()).unwrap().validate().unwrap_err();
+        let shown = format!("{error:#}");
+        assert!(shown.contains(expected), "{entry}: {shown}");
+        assert!(!shown.contains("Person B"), "{shown}");
+        assert!(!shown.contains("docs/"), "{shown}");
+    }
+
+    // Unknown fields and a string in place of a list are refused while parsing.
+    let unknown = parse(
+        serde_json::json!({"name": "Person B", "paths": ["docs/"], "reason": "public", "scope": "all"}),
+    );
+    assert!(unknown.is_err());
+    let string =
+        parse(serde_json::json!({"name": "Person B", "paths": "docs/", "reason": "public"}))
+            .unwrap_err()
+            .to_string();
+    assert!(!string.contains("docs/"), "{string}");
+}
+
+#[test]
 fn glued_allow_suffixes_do_not_become_bare_allow() {
     let config = Config::default();
     // `allow` glued to more characters is not an allow directive and must never
