@@ -10,6 +10,14 @@ use std::{
 };
 use tempfile::tempdir;
 
+/// Keeps addresses that are not on the default allow list out of this source.
+const AT: char = '@';
+
+/// A private IPv4 address, built at run time for the same reason.
+fn ip(octets: [u8; 4]) -> String {
+    octets.map(|octet| octet.to_string()).join(".")
+}
+
 fn run(cwd: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_doxguard"))
         .current_dir(cwd)
@@ -228,4 +236,118 @@ fn posix_home_ending_at_the_user_name_is_found_as_a_home_value_inside_quotes_or_
     .join("\n");
     let found = hits(only("posixHome"), &body);
     assert_eq!(lines_hit(&found), [1, 2, 3, 4, 5, 6, 7], "{found:?}");
+}
+
+#[test]
+fn values_in_markdown_underscore_emphasis_are_found() {
+    let found = hits(
+        only("email"),
+        &[
+            &format!("_staff{AT}example.org_\n"),
+            &format!("contact __staff{AT}example.org__ first\n"),
+            // example.com is on the default allow list, with emphasis too.
+            "_staff@example.com_\n",
+            "_icon@2x.png_\n",
+            // A longer identifier is not an address in emphasis.
+            "handler@module.name_suffix\n",
+        ]
+        .concat(),
+    );
+    assert_eq!(lines_hit(&found), [1, 2], "{found:?}");
+
+    let found = hits(
+        only("privateIp"),
+        &[
+            format!("_{}_\n", ip([192, 168, 1, 10])),
+            format!("host __{}__ is up\n", ip([10, 0, 0, 5])),
+            format!("id_{}\n", ip([192, 168, 1, 10])),
+            format!("{}_backup\n", ip([192, 168, 1, 10])),
+        ]
+        .concat(),
+    );
+    assert_eq!(lines_hit(&found), [1, 2], "{found:?}");
+}
+
+#[test]
+fn emphasis_markers_are_not_part_of_the_reported_value() {
+    let temp = tempdir().unwrap();
+    fs::write(
+        temp.path().join("doxguard.config.json"),
+        serde_json::json!({
+            "allow": {"emails": [format!("public{AT}example.org")], "ipv4": [ip([10, 0, 0, 5])]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("fixture.txt"),
+        format!(
+            "_staff{AT}example.org_ _public{AT}example.org_ _{}_ _{}_\n",
+            ip([10, 0, 0, 5]),
+            ip([10, 0, 0, 6])
+        ),
+    )
+    .unwrap();
+    let output = run(
+        temp.path(),
+        &[
+            "scan",
+            "--path",
+            "fixture.txt",
+            "--format",
+            "json",
+            "--show-matches",
+        ],
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut matched: Vec<_> = report["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["matched"].as_str().unwrap())
+        .collect();
+    matched.sort_unstable();
+    assert_eq!(
+        matched,
+        [ip([10, 0, 0, 6]), format!("staff{AT}example.org")]
+    );
+}
+
+#[test]
+fn personal_paths_with_json_escaped_slashes_are_found() {
+    // Built at run time so the source holds no personal path.
+    let home = format!(r"\/{}\/synthetic-user", "home");
+    let windows = format!(r"C:\/{}\/synthetic-user", "Users");
+    let body = [
+        format!("{{\"root\":\"{home}\\/project\"}}"),
+        format!("{{\"HOME\":\"{home}\"}}"),
+        format!("{{\"root\":\"{windows}\\/project\"}}"),
+        // Not found: a route that ends one segment after home, as without escapes.
+        format!("{{\"redirect\":\"{home}\"}}"),
+    ]
+    .join("\n");
+    let structural = serde_json::json!({
+        "windowsPath": true, "posixHome": true, "privateIp": false, "email": false
+    });
+    let mut lines = lines_hit(&hits(structural, &body));
+    lines.dedup();
+    assert_eq!(lines, [1, 2, 3]);
+}
+
+#[test]
+fn web_routes_in_a_javascript_regex_are_not_home_paths() {
+    // Built at run time so the source holds no home path. The slash that closes
+    // the regex is not a separator of the path.
+    let route = format!(r"\/{}\/dashboard", "home");
+    let body = [
+        format!("if (/^{route}/.test(path)) {{}}"),
+        format!("p.replace(/{route}/g, \"/\")"),
+        format!("if (/^{route}\\/?$/.test(path)) {{}}"),
+        // Found: the path goes on after the name.
+        format!("{{\"root\":\"{route}\\/project\"}}"),
+        format!("{{\"root\":\"{route}\\/\"}}"),
+    ]
+    .join("\n");
+    let found = hits(only("posixHome"), &body);
+    assert_eq!(lines_hit(&found), [4, 5], "{found:?}");
 }

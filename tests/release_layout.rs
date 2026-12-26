@@ -371,7 +371,7 @@ fn npm_recovery_preserves_platform_order_retry_and_existing_version_skip() {
         "if npm view \"$name@$version\" version >/dev/null 2>&1; then",
         "for attempt in 1 2 3 4 5; do",
         "delay=$((attempt * attempt * 15))",
-        "grep -Eqi '429|rate.?limit' publish.log",
+        "grep -Eq '^npm (error|ERR!) (code E429|429 )' publish.log",
         "for slug in win32-x64 win32-arm64 linux-x64 linux-arm64 darwin-x64 darwin-arm64; do\n            publish_once \"npm/platforms/$slug\"\n          done\n          publish_once \".\"",
     ] {
         assert!(

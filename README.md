@@ -1,51 +1,5 @@
 # doxguard
 
-## Private HTML review of staged findings
-
-Add `/.doxguard/reports/` to the repository's `.gitignore`, then run:
-
-```sh
-doxguard review --staged --strict
-# An explicit configuration is also supported:
-doxguard review --staged --config doxguard.local.json --strict
-```
-
-Open the reported HTML file locally. It shows detected values, file and line,
-staged context, detection reasons and whether Git reports the line as added or
-existing. Unstaged edits are not used. Rename classification follows Git's rename
-detection: a rename below Git's similarity threshold is an added file. This is
-not a claim that a word first appeared in repository history. Unavailable
-comparisons are marked unknown. Changed index or HEAD during collection aborts
-the review; rerun it after staging finishes. Alternate `GIT_INDEX_FILE` is honored.
-
-The report uses immutable blob IDs captured from the index and has no external
-assets or network requests. Warnings and coverage gaps remain visible. Terminal
-output contains the generated path and counts, not detected values or context.
-Exit codes: `0` = no findings or coverage gaps, `1` = report created with findings
-or coverage gaps, `2` = output/configuration/Git error. Existing scan modes and
-commit hooks are unchanged; a review is never a replacement for their gate.
-
-Review output requires Git exclusion and refuses tracked output directories,
-symlinks/reparse points and existing filenames. The complete report is published
-without overwriting an existing file. Unix directories/files use 0700/0600;
-Windows uses inherited directory permissions. Git exclusion does not encrypt a
-report or prevent cloud synchronization. Review HTML contains private values;
-keep it local and do not attach it to issues or upload it to an AI conversation.
-Reports are not opened automatically.
-
-Each finding has an unreviewed/public/replace/hold decision and a memo. Save in
-browser storage, or export/import a decisions JSON file. Browser storage can be
-unavailable for local files; JSON import/export remains available. JSON downloads
-use the browser's download location, not a CLI-controlled destination. Keep them
-outside Git or in the ignored report directory. JSON contains entered memos but
-does not automatically copy detected words/context. Imports require the exact
-repository and content fingerprint, so changed snapshots do not inherit stale
-decisions. The AI summary copies only finding numbers and decision states.
-
-Decisions never edit source, allowlists, baseline, ignore rules or the Git index.
-After making any intended source changes, stage them and rerun
-`doxguard scan --staged --block --strict`. A “public” memo does not bypass scanning.
-
 > Keep *you* out of your public repos — at native speed.
 
 doxguard is a Rust-powered pre-commit and pre-publish gate that stops personal identity data from
@@ -99,7 +53,7 @@ npm install doxguard && npm rebuild doxguard
 
 or use npm 11 or later.
 
-Supported v0.4.0 targets:
+Supported v0.5.0 targets:
 
 - Windows x64 and ARM64
 - Linux x64 and ARM64
@@ -115,7 +69,7 @@ Northwind Harbor
 Contoso Works
 ```
 
-Then initialize a git repository:
+Then, at the root of a git repository:
 
 ```console
 doxguard init
@@ -125,9 +79,14 @@ This creates, without overwriting existing files:
 
 - `doxguard.config.json`
 - `doxguard.ci.json`, with no private watchlists
-- `.githooks/pre-commit` as a portable fallback
-- a direct native `pre-commit` under the local git directory, selected by `core.hooksPath`
+- `.githooks/pre-commit` and `.githooks/commit-msg` as portable fallbacks
+- a direct native `pre-commit` and `commit-msg` under the local git directory, selected by
+  `core.hooksPath`: the first scans the staged files, the second the
+  [commit message](#commit-messages)
 - `.github/workflows/doxguard.yml` for structural-only CI scanning
+
+In a subdirectory `init` stops without writing anything, because GitHub reads workflows, and
+commits read the config, only at the root.
 
 Set the environment variable referenced by the generated config. The path itself does not enter
 the repository:
@@ -172,14 +131,27 @@ Exactly one mode is required:
 - `--diff`: working-tree changes compared with `HEAD`
 - `--all-tracked`: all files returned by `git ls-files`
 - `--packaged`: files returned by `npm pack --dry-run --json`
+- `--history`: every blob reachable from any Git ref, including deleted files and old versions.
+  Commit messages, author names and tag messages are not scanned here (the commit-msg hook checks
+  a message [when you commit](#commit-messages)). It needs a full clone, and
+  stops with exit 2 instead of a partial result when the repository exceeds its limits (120
+  seconds, 10,000 commits, 256 MiB of file content)
+- `--files-from-list <file>`: the repository files named in a UTF-8 list (one path per line,
+  relative to the working directory), including files Git ignores
+- `--commit-msg <file>`: a [commit message](#commit-messages) in a file, compared with the
+  watchlist only
 - `--path` / `--path-from`: literal files or recursively scanned directories, including
   files outside git. Repeat `--path` or combine it with a UTF-8 path list (one literal
   path per line). Empty lists and missing paths return exit 2. Directory links and
   Windows junctions are never followed; they count as coverage skips. Path mode applies
   configured `exemptPaths` the same way as the other modes (structural checks skipped,
-  watchlist matching still runs) and uses binary-extension exclusions, but does not
+  watchlist matching still runs) and treats binary extensions the same way, but does not
   inherit the built-in repository exemptions for tests, config, lockfiles, and local docs.
   Relative configured exemptions are interpreted from the working directory.
+  Path mode and `--packaged` read `doxguard.config.json` from the working directory. When a
+  subdirectory of a repository has none, they use the one at the repository root with all
+  its settings, and the places named in it stay relative to the root. With neither, the scan runs without your
+  watchlist and says so in a warning.
   Findings and skip warnings name each file as it was passed, plus the part found
   by walking a directory; the working directory's absolute path is not added.
 
@@ -196,8 +168,8 @@ A name you write on the command line is reported as written (for example,
 running `--path <name>` from inside your home folder reports that folder name).
 
 File and directory names are checked against the watchlist too, in every mode, so a
-private name in a path blocks even when the file's content is clean (or is never read,
-such as a binary or an exempt file). Only the watchlist applies to names, with
+private name in a path blocks even when the file's content is clean (or is not read,
+such as an image). Only the watchlist applies to names, with
 `allow.names`, `allow.namesInPaths` and `noise.shortNeedleMaxLength` as for content; inline
 directives do not.
 The name checked is the repository-relative path; for `--path` it is the path below the
@@ -211,8 +183,11 @@ not a new finding, but a new file or directory name carrying the word is. Only
 occurrences that would be a hit on their own count here, so a short word inside a longer
 word (under `noise.shortNeedleMaxLength`) does not make a name new.
 
+Without `--block` a scan only reports: it exits `0` even when the report starts with `BLOCKED`.
+A gate needs `--block`; `--strict` alone does not stop anything.
+
 `--strict` (or config `allow.disallowBareAllow` + `failOnSkip`) turns on a harder gate: bare
-`doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / symlink /
+`doxguard: allow` is ignored, and unscanned coverage skips (oversize / non-UTF-8 / UTF-16 / symlink /
 Git LFS pointer) fail when combined with `--block`. Prefer `--strict` in CI.
 
 A Git LFS pointer is only a reference to the tracked content, so it is reported as a
@@ -224,7 +199,13 @@ For instruction files that must use only the configured allowlist, also set
 The built-in repository exemptions (tests, config, local docs, hooks, workflow files, and
 lockfiles) are off by default, so those files are scanned as well. Set
 `includeDefaultExemptPaths: true` to skip them as 0.1.0 always did. Explicit `exemptPaths`
-and binary exclusions apply either way.
+and binary extensions work the same either way.
+
+A file with a known binary extension (images, PDF, archives, `.bin`, `.obj` and so on) is scanned
+when its content is text: valid UTF-8 without NUL bytes. Otherwise its content is not read, which
+is not a coverage skip and does not stop a strict gate. The report says how many files that was,
+together with the ones skipped by `includeDefaultExemptPaths`, for example
+`Contents not read: 3 file(s) (binary)`. JSON has `skipped_binary` and `skipped_built_in_exempt`.
 
 Set `requireWatchlists: true` when configured watchlist sources must all be
 available; unresolved environment variables and missing source files then exit
@@ -233,11 +214,102 @@ with no active terms only produce a warning; pass `--fail-on-empty-watchlist` to
 `scan` to stop with exit `2` in that case.
 
 Non-UTF-8 files remain coverage skips; path scans also check recoverable text
-for matches, without claiming that the complete file was inspected. A scan with
+for matches, without claiming that the complete file was inspected. Text that looks like
+UTF-16 without a byte order mark (ASCII characters alternating with NUL bytes) is handled
+the same way in every mode; save it as UTF-8 to have it inspected. Content that holds NUL
+bytes or only kana is also read as UTF-16 and compared with the watchlist, so a term in such a
+file stops the scan; the reported line number is the one an editor shows. A scan with
 coverage skips and no matches reports `INCOMPLETE` rather than `OK`.
 
 Exit codes are stable: `0` means pass/report-only, `1` means a `--block` scan found matches (or
 coverage skips under strict/`failOnSkip`), and `2` means usage or configuration error.
+
+## Commit messages
+
+A name in a commit message stays in the published history even when every file is clean. The
+`commit-msg` hook compares the message with the watchlist and stops the commit when a term is in
+it. The report gives the line number and the watchlist label, and hides the term as in files. To
+see it, run:
+
+```console
+doxguard scan --commit-msg "$(git rev-parse --git-path COMMIT_EDITMSG)" --show-matches
+```
+
+- Only the watchlist applies, not the structural patterns, so an ordinary email address or path does
+  not stop a message. `allow.names` and the `noise` settings for terms apply as in files.
+  `allow.namesInPaths` and inline `doxguard: allow` do not: such a comment would be published in the
+  message.
+- In a line such as `Co-Authored-By: Name <address>` or `Signed-off-by:`, an address that
+  `allow.emails` or `allow.emailDomains` allows (by default GitHub's `users.noreply.github.com`) is
+  not compared, and neither is the `noreply` address at `anthropic.com` or `github.com`. The name
+  before the address is compared.
+- What Git takes out again is not compared: the comment lines of its template and the diff of
+  `git commit --verbose`. Without an editor (`-m`, `-F`) Git keeps lines that start with `#`, so they
+  are compared. `commit.cleanup` and `core.commentChar` are honored in Git's settings. A
+  `--cleanup` option on the command line is not visible to a hook, so with an editor, `#` lines that
+  only this option keeps are not compared.
+- A missing, unreadable or empty watchlist is handled as in a scan of files, and a message that is
+  not UTF-8 is a coverage skip, which stops the commit.
+- Git runs the hook for `git commit` (also with `--amend`, `--fixup` and `--squash`), for the message
+  of `git merge`, and for a commit that you `reword` in an interactive rebase. It does not run it for
+  the other messages of `git rebase`, `git cherry-pick`, `git revert` and `git am`, **even when you
+  edit them** (the message of a squash in a rebase, or after a conflict in one), or with
+  `--no-verify`. Check such a message by hand: save it in a file and run
+  `doxguard scan --commit-msg <file>`.
+
+A commit-msg hook that you already have is not replaced. If it is the one in use, or if Husky or
+another `core.hooksPath` runs your hooks, `doxguard install-hooks` says so and prints this line to
+add to that hook:
+
+```sh
+"$(git rev-parse --git-common-dir)/doxguard/hooks/pre-commit" scan --commit-msg "$1" --block --strict || exit $?
+```
+
+## Review staged findings in a private HTML report
+
+Add `/.doxguard/reports/` to the repository's `.gitignore`, then run:
+
+```sh
+doxguard review --staged --strict
+# An explicit configuration is also supported:
+doxguard review --staged --config doxguard.local.json --strict
+```
+
+Open the reported HTML file locally. It shows detected values, file and line,
+staged context, detection reasons and whether Git reports the line as added or
+existing. Unstaged edits are not used. Rename classification follows Git's rename
+detection: a rename below Git's similarity threshold is an added file. This is
+not a claim that a word first appeared in repository history. Unavailable
+comparisons are marked unknown. Changed index or HEAD during collection aborts
+the review; rerun it after staging finishes. Alternate `GIT_INDEX_FILE` is honored.
+
+The report uses immutable blob IDs captured from the index and has no external
+assets or network requests. Warnings and coverage gaps remain visible. Terminal
+output contains the generated path and counts, not detected values or context.
+Exit codes: `0` = no findings or coverage gaps, `1` = report created with findings
+or coverage gaps, `2` = output/configuration/Git error. Existing scan modes and
+commit hooks are unchanged; a review is never a replacement for their gate.
+
+Review output requires Git exclusion and refuses tracked output directories,
+symlinks/reparse points and existing filenames. The complete report is published
+without overwriting an existing file. Unix directories/files use 0700/0600;
+Windows uses inherited directory permissions. Git exclusion does not encrypt a
+report or prevent cloud synchronization. Review HTML contains private values;
+keep it local and do not attach it to issues or upload it to an AI conversation.
+Reports are not opened automatically.
+
+Each finding has an unreviewed/public/replace/hold decision and a memo. Save in
+browser storage, or export/import a decisions JSON file. Browser storage can be
+unavailable for local files; JSON import/export remains available. JSON downloads
+use the browser's download location, not a CLI-controlled destination. Keep them
+outside Git or in the ignored report directory. JSON contains entered memos but
+does not automatically copy detected words/context. Imports require the exact
+repository and content fingerprint, so changed snapshots do not inherit stale
+decisions. The AI summary copies only finding numbers and decision states.
+
+Decisions never edit source, allowlists, baseline, ignore rules or the Git index.
+After making any intended source changes, stage them and rerun
+`doxguard scan --staged --block --strict`. A “public” memo does not bypass scanning.
 
 ## Configuration
 
@@ -284,7 +356,8 @@ the column is selected by number; give header-less CSV files a header row.
   "noise": {
     "minNeedleLength": 2,
     "skipShortKanaGivenNames": true,
-    "asciiCaseInsensitive": false
+    "asciiCaseInsensitive": false,
+    "widthInsensitive": false
   },
   "exemptPaths": ["generated/"],
   "includeDefaultExemptPaths": true,
@@ -292,6 +365,16 @@ the column is selected by number; give header-less CSV files a header row.
   "failOnSkip": false
 }
 ```
+
+Watchlist terms are compared by the characters you see: a letter stored with a separate combining
+mark (`カ` + `゛` for `ガ`, as in file names from macOS) matches the same letter stored as one
+character. Set `noise.widthInsensitive: true` to also match full-width and half-width forms
+(`ＡＢＣ` and `ABC`, `ｶﾞ` and `ガ`, the ideographic space and a space). Other differences, such as
+the number of spaces, still need their own line in the watchlist.
+
+Every setting you leave out keeps its default, also inside `allow`: without `emailDomains`,
+addresses at `example.com` and `users.noreply.github.com` stay allowed. A list you write replaces
+the default, so `"emailDomains": []` allows neither.
 
 Text files are streamed line by line and read to the end whatever their size, so a large
 generated file is inspected instead of becoming a coverage skip. Set `maxFileSize` (bytes) only
@@ -303,7 +386,7 @@ private path is not accidentally committed. `DOXGUARD_CONFIG` can point to an en
 when even the source layout should stay out of the repository.
 
 Each `exemptPaths` entry is a repository-relative exact file or directory subtree. An exempt path
-skips the built-in **structural** patterns (so synthetic fixtures with placeholder IPs or paths do
+skips the **structural** patterns, built-in and `custom` (so synthetic fixtures with placeholder IPs or paths do
 not fail the scan), but **watchlist matching still runs** on it, so an exempt file cannot silently
 hide a real private identity. For example, `generated/` exempts `generated/report.txt` from
 structural checks, while `src/generated/report.txt` and `generated.json` stay fully scanned.
@@ -351,6 +434,20 @@ RFC1918 check too. Enabling `structural.ipv4` replaces the RFC1918-only pattern 
 the broader check, so each IP is reported once. Explicitly allow only intentionally
 public values, and keep private allowlists outside version control.
 
+## Adding watchlist terms
+
+`doxguard watch add` appends terms to a `lines` watchlist outside the repository. It never
+prints, removes or rewrites a term:
+
+```console
+doxguard watch add --stdin < new-terms.txt
+doxguard watch add --dry-run "Northwind Harbor"
+```
+
+Terms given as arguments stay in your shell history, so prefer `--stdin`. The output shows counts
+only. Exit `2` with `REJECTED` means the named kinds of terms (such as `too-short`) were refused
+while the others were added; `--source <N>` selects another `lines` source than the first.
+
 ## Allowing a term only in named places
 
 Some files must publish a word that is also on your watchlist, such as a public figure whose
@@ -377,7 +474,8 @@ you list:
   the same ASCII case rule as the watchlist (`noise.asciiCaseInsensitive`).
 - `paths` are repository-relative files, or directories ending in `/`, checked like
   `exemptPaths`: absolute paths and `.` / `..` components are rejected. For `--path` scans they
-  are compared with the path below the working directory.
+  are compared with the path below the working directory (or below the repository root, when a
+  subdirectory uses the root config).
 - `reason` is required: say why the term may appear there.
 - Inside those places only that term's hits are dropped, in contents, in file and directory
   names, in `--history` and in `review`. The term still blocks everywhere else, and other terms,
@@ -412,8 +510,29 @@ Run this after upgrading doxguard:
 doxguard install-hooks
 ```
 
-It refreshes the cached native binary in the local git directory. The cache is never tracked. If
+It refreshes the cached native binaries in the local git directory (once per clone; linked
+worktrees share them). The cache is never tracked. If
 Husky is detected, doxguard leaves it untouched and prints the command to add to the existing hook.
+
+Upgrading alone does not change a clone: one set up with version 0.4.0 or earlier does not check
+[commit messages](#commit-messages) until you run `doxguard install-hooks` there again.
+
+That run also adds `.githooks/commit-msg` next to a `.githooks/pre-commit` that doxguard wrote, for
+you to commit. It does not when `core.hooksPath` names another place. If a tool of yours records which
+files `.githooks` holds, update its record when that file arrives. In a clone whose `core.hooksPath` is
+`.githooks` itself, commits stop once that file arrives, until you run `doxguard install-hooks` there with
+the new version. When you add the file on Windows, use `git add --chmod=+x .githooks/commit-msg`:
+Git on Linux and macOS skips a hook that is not executable.
+
+The CI workflow written by `init` names one exact version, so it does not follow that upgrade. A
+new version can find more than the old one, so check before raising it:
+
+1. Read the [changelog](https://github.com/ishizakahiroshi/doxguard/blob/main/CHANGELOG.md) from
+   the pinned version to the new one.
+2. In the repository, run the command from the workflow with the new version, for example
+   `npx --yes doxguard@<version> scan --all-tracked --block --strict --config doxguard.ci.json`.
+3. Fix or allow what it reports, then change the version in `.github/workflows/doxguard.yml` in
+   the same pull request.
 
 ## Privacy and safety
 
@@ -421,7 +540,8 @@ Husky is detected, doxguard leaves it untouched and prints the command to add to
 - Repository config contains environment-variable references, not private absolute paths.
 - CI normally runs structural patterns only because private watchlists are unavailable there.
 - Scan commands are read-only: they report and return an exit code, but never edit or delete files.
-- Known binary extensions are skipped. Lockfiles retain structural checks, while `exemptPaths`
+- Files with a known binary extension are skipped unless they hold text, and the report counts
+  them. Lockfiles retain structural checks, while `exemptPaths`
   retain watchlist checks. `includeDefaultExemptPaths: true` opts into the old built-in exemptions
   and lockfile skips. Text files are read in full unless `maxFileSize` is set.
   A passing scan is not a verdict that large raw data (for example conversation logs) is safe to hand to a third party: set `maxFileSize` so oversized files are reported as coverage skips instead of being read whole, and review such data separately.
@@ -437,10 +557,24 @@ Node・npm・Cargoの起動待ちは発生しません。watchlistは手元か�
 動作します。APIキーを検知するgitleaks等とは競合せず、補完関係です。構造検査のメールでは、
 `icon@2x.png` のような `@2x` 形式の画像名は対象外です。
 
+止まった理由を画面で確かめたいときは、`doxguard review --staged` で、検出した語・場所・前後の行を
+手元だけの HTML にまとめられます（先に `/.doxguard/reports/` を `.gitignore` に入れます）。検査を
+止める働きがあるのは `--block` を付けた `scan` だけで、`--strict` だけでは止まりません。
+
 公開してよい場所が決まっている語は、`allow.namesInPaths` で「監視語 1 つ」と「場所（ファイル、
 または末尾が `/` のフォルダ）」の組と理由を書くと、その場所の中のその語の当たりだけが外れます。
 同じ語はほかの場所で止まり続け、別の監視語はその場所でも止まります。外した数は値を出さずに
 数えます。組は監視語と同じく、手元の設定（`DOXGUARD_CONFIG`）に置いてください。
+
+コミットの説明文も、監視語と照らし合わせます。監視語が入っていると `commit-msg` の hook が commit を
+止め、語は伏せて行番号だけを出します。見るのは監視語だけで、ふつうのメールやパスでは止まりません。
+`Co-Authored-By:` のような行の公開のメールは対象外です（名前は見ます）。エディタを開いたときに Git が
+後で消す `#` の行と `--verbose` の差分は見ず、`-m` のように Git が `#` の行を残すときは見ます。すでにある
+別の commit-msg hook は置き換えず、足す 1 行を案内します。`git rebase`（`reword` を除く）・
+`git cherry-pick`・`git revert`・`git am` の説明文では、エディタで直したときも Git がこの hook を
+呼びません。ファイルに保存して `doxguard scan --commit-msg <ファイル>` で見てください。
+**0.4.0 以前に設定したリポジトリでは、版を上げただけでは説明文の検査は始まりません。
+`doxguard install-hooks` を入れ直してください。**
 
 ## Development
 
@@ -458,7 +592,7 @@ All fixtures must be synthetic. Never commit a real watchlist or a literal priva
 
 MIT © Hiroshi Ishizaka (ishizakahiroshi)
 
-## Release-candidate safety notes
+## Safety notes
 
 - Git selectors preserve complete NUL-delimited names, including spaces and quotes.
   Explicit paths keep native operating-system resolution; a literal Unix backslash
@@ -471,16 +605,16 @@ MIT © Hiroshi Ishizaka (ishizakahiroshi)
   worktree aliases. Links and gitlinks are coverage skips; use
   `--block --strict` to fail closed.
 - UTF-8 BOM is accepted at the beginning of a lines watchlist.
-  `requireWatchlists` requires readable configured sources, not nonempty contents:
-  when they are readable but hold no active terms, the scan prints a fixed warning
-  on stderr and still exits `0`. Add `--fail-on-empty-watchlist` to exit `2` instead.
+  `requireWatchlists` requires readable configured sources, not nonempty contents.
+  With or without it, when the sources that were read hold no active terms, the scan
+  prints a fixed warning on stderr and still exits `0`. Add `--fail-on-empty-watchlist` to exit `2` instead.
 - Default reports redact ASCII-case variants in hit metadata. `--show-matches`
   explicitly opts into original match metadata.
 - `--packaged` supports one standalone package at its own root. Workspace and
   multi-package selections fail as unsupported instead of scanning root aliases.
   npm lifecycle scripts remain disabled during the manifest query.
 - Initialization rejects linked output paths and linked ancestors. Existing
-  custom/Husky/default Git hooks are preserved; when a default hook is present,
+  custom/Husky/default Git hooks are preserved, including a commit-msg hook; when a default hook is present,
   integrate the prepared doxguard hook manually instead of replacing hooksPath.
 - CI and generated workflows use Node.js 24 LTS. Rust MSRV remains 1.85.
   Release jobs consume one resolved tag commit and require Validate for that SHA.

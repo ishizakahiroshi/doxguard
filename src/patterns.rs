@@ -8,6 +8,8 @@ enum AllowRule {
     Email,
     Domain,
     Ipv4,
+    /// Like `Ipv4`, but an address glued to an ASCII word is not reported.
+    PrivateIpv4,
     PrivateRepo,
     PosixHome,
 }
@@ -29,14 +31,16 @@ impl StructuralPattern {
                 let allowed = allowed.trim().trim_matches('.').to_ascii_lowercase();
                 matched == allowed || matched.ends_with(&format!(".{allowed}"))
             }),
-            Some(AllowRule::Ipv4) => ipv4_address(matched).is_some_and(|address| {
-                config
-                    .allow
-                    .ipv4
-                    .iter()
-                    .filter_map(|s| ipv4_network(s))
-                    .any(|(net, mask)| address & mask == net & mask)
-            }),
+            Some(AllowRule::Ipv4 | AllowRule::PrivateIpv4) => {
+                ipv4_address(matched).is_some_and(|address| {
+                    config
+                        .allow
+                        .ipv4
+                        .iter()
+                        .filter_map(|s| ipv4_network(s))
+                        .any(|(net, mask)| address & mask == net & mask)
+                })
+            }
             Some(AllowRule::PrivateRepo) => {
                 matched.rsplit(['/', '\\']).next().is_some_and(|repo| {
                     config
@@ -47,6 +51,23 @@ impl StructuralPattern {
                 })
             }
             Some(AllowRule::PosixHome) | None => false,
+        }
+    }
+
+    /// The part of a regex match that is the value itself. The email and private
+    /// IPv4 patterns accept underscores after a value (Markdown emphasis,
+    /// `_user@example.com_`), because `_` is a word character and would hide
+    /// the boundary; those markers are not part of the value.
+    pub fn value_span(&self, line: &str, span: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let matched = &line[span.clone()];
+        let trailing = matched.len() - matched.trim_end_matches('_').len();
+        let leading = matched.len() - matched.trim_start_matches('_').len();
+        match self.allow {
+            Some(AllowRule::PrivateIpv4) => span.start..span.end - trailing,
+            // A local part may start with `_`, so drop only the opening half of
+            // a pair.
+            Some(AllowRule::Email) => span.start + leading.min(trailing)..span.end - trailing,
+            _ => span,
         }
     }
 
@@ -63,10 +84,15 @@ impl StructuralPattern {
                     || (after == Some('.')
                         && line[span.end + 1..].starts_with(|c: char| c.is_ascii_alphanumeric())))
             }
-            Some(AllowRule::Ipv4) => {
+            Some(AllowRule::Ipv4 | AllowRule::PrivateIpv4) => {
+                let glued = matches!(self.allow, Some(AllowRule::PrivateIpv4))
+                    && line[..span.start]
+                        .trim_end_matches('_')
+                        .ends_with(|c: char| c.is_ascii_alphanumeric());
                 // A '.' after the address only continues it when a digit follows;
                 // otherwise it ends the sentence (`... 192.0.2.1.`).
-                !(before.is_some_and(|c| c.is_ascii_digit() || c == '.')
+                !(glued
+                    || before.is_some_and(|c| c.is_ascii_digit() || c == '.')
                     || after.is_some_and(|c| c.is_ascii_digit())
                     || (after == Some('.')
                         && line[span.end + 1..].starts_with(|c: char| c.is_ascii_digit())))
@@ -81,10 +107,28 @@ impl StructuralPattern {
             // the argument of cd, a cwd key), so web routes such as
             // `/home/<page>` stay quiet.
             Some(AllowRule::PosixHome) => {
-                line[span.clone()].ends_with('/') || written_as_a_home(&line[..span.start])
+                goes_on_after_the_name(&line[span.clone()], &line[span.end..])
+                    || written_as_a_home(&line[..span.start])
             }
             _ => true,
         }
+    }
+}
+
+/// Whether a matched home path has a separator after the user name. A path that
+/// escapes its slashes (`\/home\/<name>`) must escape that one too: a bare `/`
+/// there closes a JavaScript regex (`/^\/home\/<page>/`), and `\/?` is the
+/// optional last slash of a route in one.
+fn goes_on_after_the_name(matched: &str, after: &str) -> bool {
+    let Some(path) = matched.strip_suffix('/') else {
+        return false;
+    };
+    let escaped = path.trim_end_matches('\\');
+    let before_name = escaped.rfind('/').map_or("", |slash| &escaped[..slash]);
+    if before_name.ends_with('\\') {
+        path.ends_with('\\') && !after.starts_with('?')
+    } else {
+        true
     }
 }
 
@@ -222,7 +266,7 @@ pub(crate) fn ipv4_network(value: &str) -> Option<(u32, u32)> {
     Some((ipv4_address(address)?, mask))
 }
 
-fn email_allowed(matched: &str, config: &Config) -> bool {
+pub(crate) fn email_allowed(matched: &str, config: &Config) -> bool {
     let email = matched.to_ascii_lowercase();
     if config
         .allow
@@ -261,8 +305,9 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
     if config.structural.windows_path {
         patterns.push(pattern(
             "Windows personal absolute path",
-            // Case-insensitive Users/dev; allow JSON-style doubled backslashes.
-            r"(?i)[A-Za-z]:(?:\\+|/)(?:Users|dev)(?:\\+|/)",
+            // Case-insensitive Users/dev; allow JSON-style doubled backslashes
+            // and JSON-escaped slashes (`C:\/...`).
+            r"(?i)[A-Za-z]:(?:\\+/?|/)(?:Users|dev)(?:\\+/?|/)",
             "Remove the personal absolute path or replace it with a placeholder / 個人の絶対パスを削除するか、プレースホルダーへ置き換えてください",
             None,
         ));
@@ -272,7 +317,8 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
             "POSIX home path",
             // The trailing '/' is optional here; valid_span keeps a path that
             // ends at the user name only where a home directory is written.
-            r"/(?:Users|home)/[a-zA-Z0-9_.-]+/?",
+            // Some JSON writers escape every slash (`\/`).
+            r"\\?/(?:Users|home)\\?/[a-zA-Z0-9_.-]+(?:\\?/)?",
             "Replace the home path with ~/ or a placeholder / ホームパスを ~/ またはプレースホルダーへ置き換えてください",
             Some(AllowRule::PosixHome),
         ));
@@ -282,16 +328,18 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
         // 10.999.0.1 stay quiet while inventory-style 192.168.001.100 still hits.
         // ASCII word boundaries: a Unicode `\b` sees no boundary between a
         // Japanese character and a digit, which hid an address written with no
-        // space between it and the surrounding Japanese text.
+        // space between it and the surrounding Japanese text. The one before
+        // the address is in `valid_span`, so the regex starts with a literal
+        // that can be searched for quickly.
         const OCTET: &str = r"(?:25[0-5]|2[0-4]\d|[01]?\d?\d)";
         let private_ip = format!(
-            r"(?-u:\b)(?:10\.{OCTET}\.{OCTET}\.{OCTET}|172\.(?:1[6-9]|2\d|3[01])\.{OCTET}\.{OCTET}|192\.168\.{OCTET}\.{OCTET})(?-u:\b)"
+            r"(?:10\.{OCTET}\.{OCTET}\.{OCTET}|172\.(?:1[6-9]|2\d|3[01])\.{OCTET}\.{OCTET}|192\.168\.{OCTET}\.{OCTET})_*(?-u:\b)"
         );
         patterns.push(pattern(
             "Private IPv4 (RFC1918)",
             &private_ip,
             "Generalize or remove the internal IP address; for documentation examples, use RFC5737 addresses (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) / 内部 IP アドレスを一般化するか削除してください。文書の例には RFC5737 の文書用アドレスを使ってください",
-            Some(AllowRule::Ipv4),
+            Some(AllowRule::PrivateIpv4),
         ));
     }
     if config.structural.ipv4 {
@@ -324,7 +372,7 @@ pub fn build(config: &Config) -> Result<Vec<StructuralPattern>> {
             "Email address (not on public allowlist)",
             // ASCII word boundaries so addresses written directly against
             // Japanese text are still found (see the private IPv4 pattern).
-            r"(?-u:\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}(?-u:\b)",
+            r"(?-u:\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}_*(?-u:\b)",
             "Remove the non-public email or add an explicitly public address/domain to allow / 非公開メールを削除するか、公開済みと確認したアドレスまたはドメインを許可設定へ追加してください",
             Some(AllowRule::Email),
         ));

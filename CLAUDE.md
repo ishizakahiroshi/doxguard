@@ -36,11 +36,14 @@ env 展開されたパス参照だけを書き、CI では構造パターン（�
 `npm/platforms/` が OS/arch 別 npm package の release template。
 原型は作者が各リポジトリで使っていたローカルwatchlistスキャナ。
 
-## 主要コマンド（実装後の予定）
+## 主要コマンド
 
-- スキャン: `npx doxguard scan --staged` / `--diff` / `--all-tracked` / `--packaged`
+- スキャン: `npx doxguard scan --staged` / `--diff` / `--all-tracked` / `--packaged` / `--history` / `--path <場所>`（止めるには `--block`）
+- コミットの説明文の検査（監視語だけ。`commit-msg` の hook が使う）: `npx doxguard scan --commit-msg <ファイル>`
+- 検出の確認（手元の HTML）: `npx doxguard review --staged`
+- 監視語の追記（リポジトリの外のリストだけ）: `npx doxguard watch add --stdin`
 - 初期配線: `npx doxguard init`（config + hook + CI workflow 生成）
-- hook 有効化: `npx doxguard install-hooks`
+- hook 有効化: `npx doxguard install-hooks`（`pre-commit` と `commit-msg`）
 
 ## AI 作業共通ルール
 
@@ -51,7 +54,7 @@ env 展開されたパス参照だけを書き、CI では構造パターン（�
 - 実在の監視語（作者の private watchlist 由来の名前・ホスト名等）をコード・テスト・fixture・ドキュメントの
   例示に書かない。fixture は必ず合成データで書く
 - 「watchlist はリポに置かない」設計を崩す変更（監視語のハードコード・config への実パス直書き）はしない
-- スキャナは read-only が原則。ファイルの書き換え・削除を行う機能を足さない
+- スキャナは read-only が原則。ファイルの書き換え・削除を行う機能を足さない（書くのは、除外済みの場所への `review` の HTML、リポジトリの外の監視語への `watch add` の追記、`init` / `install-hooks` の配線だけ）
 - 合成値は予約済みの値だけを使う（`example.com` / `.test` / 文書用 IP `192.0.2.0/24` など）。一覧は `AGENTS.md` の「合成値の作法」
 
 ## secrets-scan（このリポジトリの配線）
@@ -59,7 +62,7 @@ env 展開されたパス参照だけを書き、CI では構造パターン（�
 書く瞬間の責務（固有名詞の一般化・fixture は合成データ等）は上記「AI 作業共通ルール」の参照先に従う。このリポジトリ固有の配線は以下:
 
 - scanner: doxguard 自身（手動実行: `cargo run -- scan --staged --block --strict`、release build 後は `target/release/doxguard`）
-- layer 2: git dir 内の `doxguard/hooks/pre-commit`（Rust binary を hook として直接起動。`.githooks/pre-commit` は fallback）/ layer 3: `.github/workflows/validate.yml` / layer 4: `.github/workflows/release.yml`
+- layer 2: git dir 内の `doxguard/hooks/pre-commit`（Rust binary を hook として直接起動。`.githooks/pre-commit` は fallback）と、説明文を監視語で見る `doxguard/hooks/commit-msg` / layer 3: `.github/workflows/validate.yml` / layer 4: `.github/workflows/release.yml`
 - 作者環境の full coverage は gitignored な `doxguard.local.json` を `DOXGUARD_CONFIG` で参照する。未設定環境では構造 regex のみで継続
 
 ## 関連ドキュメント

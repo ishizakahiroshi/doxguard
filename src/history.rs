@@ -101,6 +101,68 @@ fn oid_valid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The blobs among `candidates` (with their sizes) that hold text. They are read
+/// in batches, because one Git process per image would use up the time budget.
+/// Past the total size limit the rest counts as not read.
+fn text_blobs(
+    cwd: &Path,
+    candidates: Vec<(&str, u64)>,
+    started: Instant,
+) -> Result<HashSet<String>> {
+    // More than the `<oid> blob <size>` line and the line end after the content.
+    const FRAME: u64 = 128;
+    let mut text = HashSet::new();
+    let mut batches: Vec<(u64, Vec<&str>)> = Vec::new();
+    let mut total = 0u64;
+    for (oid, size) in candidates {
+        let size = size + FRAME;
+        total += size;
+        if total > TOTAL_IO_LIMIT {
+            break;
+        }
+        match batches.last_mut() {
+            Some((used, oids)) if *used + size <= OUTPUT_LIMIT => {
+                *used += size;
+                oids.push(oid);
+            }
+            _ => batches.push((size, vec![oid])),
+        }
+    }
+    for (_, oids) in batches {
+        let request = format!("{}\n", oids.join("\n")).into_bytes();
+        let output = git_bytes(
+            cwd,
+            &["cat-file", "--batch"],
+            Some(request),
+            OUTPUT_LIMIT,
+            started,
+        )?;
+        let mut rest = output.as_slice();
+        for oid in oids {
+            let content = (|| {
+                let end = rest.iter().position(|byte| *byte == b'\n')?;
+                let size = std::str::from_utf8(&rest[..end])
+                    .ok()?
+                    .strip_prefix(oid)?
+                    .strip_prefix(" blob ")?
+                    .parse::<usize>()
+                    .ok()?;
+                let content = rest.get(end + 1..)?.get(..size)?;
+                rest = rest.get(end + 1 + size + 1..)?;
+                Some(content)
+            })()
+            .ok_or_else(|| anyhow!("invalid history object batch"))?;
+            if !content.contains(&0)
+                && std::str::from_utf8(content).is_ok()
+                && !is_lfs_pointer(content)
+            {
+                text.insert(oid.to_owned());
+            }
+        }
+    }
+    Ok(text)
+}
+
 pub fn scan_history(
     cwd: &Path,
     config: &Config,
@@ -335,7 +397,25 @@ pub fn scan_history(
     let none_allowed = HashSet::new();
     let mut scanned = 0;
     let mut coverage_skips = 0;
+    let mut skipped_binary = 0;
+    let mut skipped_built_in_exempt = 0;
     let mut blob_bytes = 0u64;
+    let blob_limit = config.bounded_file_size().min(HISTORY_BLOB_MAX_BYTES);
+    // Files with a binary extension are scanned only when they hold text.
+    let candidates: BTreeMap<&str, u64> = targets
+        .iter()
+        .filter(|(path, oid, mode)| {
+            named.contains(oid)
+                && !matches!(mode.as_str(), "120000" | "160000")
+                && matches!(
+                    classify_path(path, cwd, config, ScanMode::Staged),
+                    Eligibility::ScanIfText(_)
+                )
+        })
+        .filter_map(|(_, oid, _)| Some((oid.as_str(), *blobs.get(oid)?)))
+        .filter(|(_, size)| *size <= blob_limit)
+        .collect();
+    let text = text_blobs(cwd, candidates.into_iter().collect(), started)?;
     for (path, oid, mode) in targets {
         let reason = if mode == "120000" {
             Some("history symlink")
@@ -354,13 +434,20 @@ pub fn scan_history(
         } else {
             match classify_path(&path, cwd, config, ScanMode::Staged) {
                 Eligibility::Scan(kind) => kind,
-                Eligibility::QuietSkip => continue,
+                Eligibility::ScanIfText(kind) if text.contains(&oid) => kind,
+                Eligibility::ScanIfText(_) | Eligibility::BinarySkip => {
+                    skipped_binary += 1;
+                    continue;
+                }
+                Eligibility::QuietSkip => {
+                    skipped_built_in_exempt += 1;
+                    continue;
+                }
                 Eligibility::CoverageSkip(_) => {
                     unreachable!("staged classification has no coverage probe")
                 }
             }
         };
-        let blob_limit = config.bounded_file_size().min(HISTORY_BLOB_MAX_BYTES);
         if blobs.get(&oid).is_none_or(|size| *size > blob_limit) {
             coverage_skips += 1;
             warnings.push(format!(
@@ -390,9 +477,16 @@ pub fn scan_history(
                 continue;
             }
         };
-        scanned += 1;
+        if is_utf16_without_mark(content.as_bytes()) {
+            coverage_skips += 1;
+            warnings.push(format!("WARN: skipped {path} (blob {oid}; {UTF16_SKIP})"));
+        } else {
+            scanned += 1;
+        }
         let scoped = scoped_at.get(&path).unwrap_or(&none_allowed);
+        let mut hint = Utf16Hint::default();
         for (index, line) in content.lines().enumerate() {
+            hint.see(line);
             let directives = LineDirectives::new(line, config);
             if kind.wants_watchlist() {
                 let haystack = if config.noise.ascii_case_insensitive {
@@ -404,6 +498,7 @@ pub fn scan_history(
                     .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
                 {
                     if directives.allows(&item.needle)
+                        || directives.allows(&line[span.clone()])
                         || !keep_unless_scoped(&item.needle, scoped, &mut scoped_allowed_hits)
                     {
                         continue;
@@ -427,8 +522,9 @@ pub fn scan_history(
                 for pattern in patterns {
                     let mut seen = HashSet::new();
                     for found in pattern.regex.find_iter(line) {
-                        let matched = found.as_str();
-                        if !pattern.valid_span(line, found.range())
+                        let span = pattern.value_span(line, found.range());
+                        let matched = &line[span.clone()];
+                        if !pattern.valid_span(line, span.clone())
                             || pattern.is_allowed(matched, config)
                             || directives.allows(matched)
                             || !seen.insert(matched)
@@ -458,6 +554,37 @@ pub fn scan_history(
                 bail!("history scan exceeded 120 second budget");
             }
         }
+        if kind.wants_watchlist() && hint.wants_utf16() {
+            let mut on_line = |line: Utf16Line| {
+                if !hint.accepts(&line.text) {
+                    return;
+                }
+                let found = watchlist_hits(
+                    &line.text,
+                    &LineKeys::new(&line.text),
+                    &LineDirectives::new(&line.text, config),
+                    &path,
+                    line.number,
+                    matcher,
+                    config,
+                    scoped,
+                    &mut scoped_allowed_hits,
+                );
+                hits.extend(found.into_iter().map(|hit| ScanHit {
+                    blob_oid: Some(oid.clone()),
+                    variable: None,
+                    ..hit
+                }));
+            };
+            for big_endian in [false, true] {
+                let mut lines = Utf16Lines::new(big_endian);
+                lines.feed(content.as_bytes(), &mut on_line);
+                lines.finish(&mut on_line);
+            }
+            if hits.len() > HIT_LIMIT {
+                bail!("history exceeds 100000 findings; narrow or clean the repository");
+            }
+        }
     }
     warnings.extend(stale_scoped_allow_warning(config, matcher));
     Ok(ScanResult {
@@ -470,6 +597,8 @@ pub fn scan_history(
         total_files,
         exempt_or_skipped: total_files - scanned,
         coverage_skips,
+        skipped_binary,
+        skipped_built_in_exempt,
         watchlist_needles: matcher.len(),
         structural_patterns: patterns.len(),
         hits,

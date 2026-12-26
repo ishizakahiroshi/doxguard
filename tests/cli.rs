@@ -629,6 +629,26 @@ fn diff_scan_blocks_unstaged_changes() {
 }
 
 #[test]
+fn init_below_the_repository_root_stops_and_writes_nothing() {
+    let temp = tempdir().unwrap();
+    git(temp.path(), &["init", "-q"]);
+    let below = temp.path().join("packages").join("a");
+    fs::create_dir_all(&below).unwrap();
+
+    let output = run(binary(), &below, &["init"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("repository root"), "{stderr}");
+    assert!(stderr.contains("`cd ../..`"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read_dir(&below).unwrap().count(), 0);
+    assert!(!temp.path().join(".git/doxguard").exists());
+
+    let output = run(binary(), temp.path(), &["init"]);
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn packaged_scan_blocks_leaky_pack_contents() {
     let temp = tempdir().unwrap();
     fs::write(

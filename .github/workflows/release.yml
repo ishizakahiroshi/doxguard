@@ -343,7 +343,7 @@ jobs:
                 if npm publish "$dir" --access public --provenance --tag "$dist_tag" 2>publish.log; then
                   return 0
                 fi
-                if ! grep -Eqi '429|rate.?limit' publish.log || [[ "$attempt" == 5 ]]; then
+                if ! grep -Eq '^npm (error|ERR!) (code E429|429 )' publish.log || [[ "$attempt" == 5 ]]; then
                   cat publish.log >&2
                   return 1
                 fi

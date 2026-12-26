@@ -3,7 +3,7 @@ use crate::{
     config::{self, process_env},
     patterns,
     scan::{self, ContentLoad, ScanHit},
-    watchlist,
+    utf16, watchlist,
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -146,6 +146,9 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
                 ContentLoad::CoverageSkip(scan::LFS_POINTER_SKIP)
             } else {
                 match String::from_utf8(blob) {
+                    Ok(text) if scan::is_utf16_without_mark(text.as_bytes()) => {
+                        ContentLoad::Partial(text, scan::UTF16_SKIP)
+                    }
                     Ok(text) => ContentLoad::Text(text),
                     Err(_) => ContentLoad::CoverageSkip("non-UTF-8 staged blob"),
                 }
@@ -237,24 +240,44 @@ pub fn collect(cwd: &Path, config_path: Option<&Path>, strict: bool) -> Result<R
                     context: String::new(),
                 };
             }
+            let content = match contents.get(&hit.file) {
+                Some(ContentLoad::Text(text) | ContentLoad::Partial(text, _)) => Some(text),
+                _ => None,
+            };
+            // A hit in content read as UTF-16 counts lines differently from Git.
+            let utf16 =
+                content.and_then(|text| utf16::lines_with(text, hit.line_number, &hit.matched));
+            let git_lines = utf16
+                .as_ref()
+                .and_then(|lines| lines.get(hit.line_number - 1))
+                .map_or(hit.line_number..hit.line_number + 1, |line| {
+                    line.git_lines.clone()
+                });
             let change = match ranges.get(&hit.file).and_then(Option::as_ref) {
-                Some(ranges) if ranges.iter().any(|r| r.contains(&hit.line_number)) => "added",
+                Some(ranges)
+                    if ranges
+                        .iter()
+                        .any(|r| r.start < git_lines.end && git_lines.start < r.end) =>
+                {
+                    "added"
+                }
                 Some(_) => "existing",
                 None => "unknown",
             }
             .to_owned();
-            let context = match contents.get(&hit.file) {
-                Some(ContentLoad::Text(text)) => text
-                    .lines()
-                    .enumerate()
-                    .filter(|(n, _)| (n + 1).abs_diff(hit.line_number) <= 2)
-                    .map(|(n, line)| {
-                        format!("{}: {}", n + 1, line.chars().take(2000).collect::<String>())
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => String::new(),
+            let lines: Box<dyn Iterator<Item = &str>> = match (&utf16, content) {
+                (Some(lines), _) => Box::new(lines.iter().map(|line| line.text.as_str())),
+                (None, Some(text)) => Box::new(text.lines()),
+                (None, None) => Box::new(std::iter::empty()),
             };
+            let context = lines
+                .enumerate()
+                .filter(|(n, _)| (n + 1).abs_diff(hit.line_number) <= 2)
+                .map(|(n, line)| {
+                    format!("{}: {}", n + 1, line.chars().take(2000).collect::<String>())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             Finding {
                 hit,
                 change,

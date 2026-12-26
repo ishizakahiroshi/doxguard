@@ -44,6 +44,8 @@ if (result.error) {
   process.exit(2);
 }
 if (result.signal) {
+  // Node survives some signals; a scan that was cut short must never exit 0.
+  process.exitCode = 2;
   process.kill(process.pid, result.signal);
 } else {
   process.exit(result.status ?? 2);

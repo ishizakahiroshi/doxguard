@@ -8,7 +8,10 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::config::{ColumnSpec, Config, WatchlistSource};
+use crate::{
+    config::{ColumnSpec, Config, WatchlistSource},
+    folding::Folding,
+};
 
 const WATCHLIST_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -22,7 +25,110 @@ pub struct WatchlistItem {
 pub struct WatchlistMatcher {
     items: Vec<WatchlistItem>,
     matcher: Option<AhoCorasick>,
+    folded: Option<FoldedMatcher>,
     statistics: WatchlistStatistics,
+}
+
+/// Finds the terms in text that spells them differently but looks the same
+/// (see [`Folding`]). It only adds to what the plain matcher finds.
+#[derive(Debug)]
+struct FoldedMatcher {
+    folding: Folding,
+    matcher: AhoCorasick,
+    /// Per pattern, the items that share the folded form, in load order.
+    items: Vec<Vec<usize>>,
+    /// Every needle is plain, so plain text needs no folding.
+    plain_needles: bool,
+}
+
+impl FoldedMatcher {
+    fn new(
+        items: &[WatchlistItem],
+        folding: Folding,
+        allowed_names: &HashSet<String>,
+    ) -> Result<Option<Self>> {
+        // A term spelled like an allowed name only in its folded form keeps
+        // matching its own spelling, but must not stop the allowed one.
+        let allowed: HashSet<String> = allowed_names
+            .iter()
+            .map(|name| folding.fold(name).text)
+            .collect();
+        let mut patterns: Vec<String> = Vec::new();
+        let mut shared: Vec<Vec<usize>> = Vec::new();
+        let mut known: HashMap<String, usize> = HashMap::new();
+        for (index, item) in items.iter().enumerate() {
+            let pattern = folding.fold(&item.needle).text;
+            if pattern.is_empty() || allowed.contains(&pattern) {
+                continue;
+            }
+            if let Some(&position) = known.get(&pattern) {
+                shared[position].push(index);
+            } else {
+                known.insert(pattern.clone(), patterns.len());
+                patterns.push(pattern);
+                shared.push(vec![index]);
+            }
+        }
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            folding,
+            matcher: AhoCorasickBuilder::new()
+                .match_kind(MatchKind::Standard)
+                .build(&patterns)?,
+            items: shared,
+            plain_needles: items.iter().all(|item| folding.is_plain(&item.needle)),
+        }))
+    }
+
+    /// Occurrences whose spelling is not that of a loaded needle; the plain
+    /// matcher reports the others.
+    fn occurrences(
+        &self,
+        items: &[WatchlistItem],
+        line: &str,
+        maximum: usize,
+    ) -> Vec<(usize, std::ops::Range<usize>)> {
+        if self.plain_needles && self.folding.is_plain(line) {
+            return Vec::new();
+        }
+        let folded = self.folding.fold(line);
+        self.matcher
+            .find_overlapping_iter(&folded.text)
+            .filter_map(|found| {
+                let span = folded.original(found.range())?;
+                let text = &line[span.clone()];
+                let shared = &self.items[found.pattern().as_usize()];
+                if shared.iter().any(|&index| items[index].needle == text) {
+                    return None;
+                }
+                // Two plain spellings that differ (`É` and `é`) are not the same term.
+                let plain = self.folding.is_plain(text);
+                let index = *shared
+                    .iter()
+                    .find(|&&index| !(plain && self.folding.is_plain(&items[index].needle)))?;
+                let word = |character| self.folding.is_ascii_word(character);
+                (!cut_from_a_word(&items[index].needle, line, &span, maximum, word))
+                    .then_some((index, span))
+            })
+            .collect()
+    }
+}
+
+/// Whether a needle of at most `maximum` characters (0 for no limit) sits
+/// inside a longer word.
+fn cut_from_a_word(
+    needle: &str,
+    line: &str,
+    span: &std::ops::Range<usize>,
+    maximum: usize,
+    word: impl Fn(char) -> bool,
+) -> bool {
+    maximum > 0
+        && needle.chars().count() <= maximum
+        && (line[..span.start].chars().next_back().is_some_and(&word)
+            || line[span.end..].chars().next().is_some_and(&word))
 }
 
 /// Counts candidates after variant expansion, before deduplication.
@@ -38,6 +144,15 @@ pub struct WatchlistStatistics {
 
 impl WatchlistMatcher {
     pub fn new(items: Vec<WatchlistItem>) -> Result<Self> {
+        Self::with_folding(items, Folding::default(), &HashSet::new())
+    }
+
+    /// `allowed_names` are the normalized `allow.names`, already left out of `items`.
+    pub fn with_folding(
+        items: Vec<WatchlistItem>,
+        folding: Folding,
+        allowed_names: &HashSet<String>,
+    ) -> Result<Self> {
         let matcher = if items.is_empty() {
             None
         } else {
@@ -47,6 +162,7 @@ impl WatchlistMatcher {
                     .build(items.iter().map(|item| item.needle.as_str()))?,
             )
         };
+        let folded = FoldedMatcher::new(&items, folding, allowed_names)?;
         let statistics = WatchlistStatistics {
             candidates: items.len(),
             loaded: items.len(),
@@ -55,6 +171,7 @@ impl WatchlistMatcher {
         Ok(Self {
             items,
             matcher,
+            folded,
             statistics,
         })
     }
@@ -72,11 +189,22 @@ impl WatchlistMatcher {
         self.items.iter().any(|item| item.needle == needle)
     }
 
+    /// The loaded needle that a reported spelling belongs to.
+    pub(crate) fn needle_of<'a>(&'a self, spelling: &'a str) -> &'a str {
+        if self.contains_needle(spelling) {
+            return spelling;
+        }
+        self.matches_spanned(spelling)
+            .find(|(_, span)| *span == (0..spelling.len()))
+            .map_or(spelling, |(item, _)| item.needle.as_str())
+    }
+
     pub fn matches<'a>(&'a self, line: &'a str) -> impl Iterator<Item = &'a WatchlistItem> {
         self.matches_spanned(line).map(|(item, _)| item)
     }
 
-    /// First occurrence per needle, with its byte range in the haystack.
+    /// First occurrence per needle, with its byte range in the haystack. An
+    /// occurrence in the needle's own spelling comes before the others.
     pub fn matches_spanned<'a>(
         &'a self,
         line: &'a str,
@@ -117,24 +245,21 @@ impl WatchlistMatcher {
         line: &'a str,
         maximum: usize,
     ) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> + 'a {
+        let folded = self.folded.as_ref().map_or_else(Vec::new, |folded| {
+            folded.occurrences(&self.items, line, maximum)
+        });
         self.matcher
             .as_ref()
             .into_iter()
             .flat_map(move |matcher| matcher.find_overlapping_iter(line))
             .filter_map(move |found| {
                 let index = found.pattern().as_usize();
-                let item = &self.items[index];
-                if maximum > 0 && item.needle.chars().count() <= maximum {
-                    let before = line[..found.start()].chars().next_back();
-                    let after = line[found.end()..].chars().next();
-                    if before.is_some_and(|c| c.is_ascii_alphanumeric())
-                        || after.is_some_and(|c| c.is_ascii_alphanumeric())
-                    {
-                        return None;
-                    }
-                }
-                Some((index, found.start()..found.end()))
+                let needle = &self.items[index].needle;
+                let word = |character: char| character.is_ascii_alphanumeric();
+                (!cut_from_a_word(needle, line, &found.range(), maximum, word))
+                    .then_some((index, found.range()))
             })
+            .chain(folded)
     }
 }
 
@@ -419,6 +544,7 @@ pub fn load(
     let mut statistics = WatchlistStatistics::default();
     let mut items = Vec::new();
     let mut seen = HashSet::new();
+    let mut any_source_read = false;
     let allowed_owned: HashSet<String> = allowed_names(config);
     let allowed: HashSet<&str> = allowed_owned.iter().map(String::as_str).collect();
 
@@ -478,6 +604,7 @@ pub fn load(
         let values = read_values(source, &path, limit).map_err(|_| anyhow!(
             "failed to read watchlist source #{source_number}; check readability, UTF-8/CSV columns, directory limits, and symbolic links"
         ))?;
+        any_source_read = true;
         let paren_variants = matches!(
             source,
             WatchlistSource::Csv {
@@ -514,13 +641,19 @@ pub fn load(
         }
     }
 
-    if config.require_watchlists && !config.watchlists.is_empty() && items.is_empty() {
+    // A list that was emptied (by hand or by a sync that failed) would otherwise
+    // look like a normal pass. Skipped optional sources have their own warning.
+    if any_source_read && items.is_empty() {
         warnings.push(
-            "WARN: requireWatchlists is on, but the readable watchlist sources contain no active terms; only structural patterns are checked (use --fail-on-empty-watchlist to stop instead)"
+            "WARN: the readable watchlist sources contain no active terms; only structural patterns are checked (use --fail-on-empty-watchlist to stop instead)"
                 .to_owned(),
         );
     }
-    let mut matcher = WatchlistMatcher::new(items)?;
+    let folding = Folding {
+        width_insensitive: config.noise.width_insensitive,
+        ascii_case_insensitive: config.noise.ascii_case_insensitive,
+    };
+    let mut matcher = WatchlistMatcher::with_folding(items, folding, &allowed_owned)?;
     matcher.statistics = statistics;
     Ok(LoadedWatchlists { matcher, warnings })
 }

@@ -2,7 +2,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -21,6 +21,7 @@ pub use history::scan_history;
 use crate::{
     config::Config,
     patterns::StructuralPattern,
+    utf16::{Utf16Hint, Utf16Line, Utf16Lines},
     watchlist::{WatchlistMatcher, WatchlistStatistics},
 };
 
@@ -34,6 +35,7 @@ pub enum ScanMode {
     Paths,
     FilesFromList,
     History,
+    CommitMsg,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -73,6 +75,10 @@ pub struct ScanResult {
     /// Skips that reduce coverage (oversize, non-UTF-8, symlink, unreadable blob).
     #[serde(rename = "coverage_skips")]
     pub coverage_skips: usize,
+    /// Files with a binary extension whose content is not text, so it was not read.
+    pub skipped_binary: usize,
+    /// Files skipped because of `includeDefaultExemptPaths`.
+    pub skipped_built_in_exempt: usize,
     #[serde(rename = "watchlist_needles")]
     pub watchlist_needles: usize,
     #[serde(rename = "structural_patterns")]
@@ -108,6 +114,11 @@ impl ScanKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Eligibility {
     Scan(ScanKind),
+    /// A binary extension: scanned only when the content turns out to be text.
+    ScanIfText(ScanKind),
+    /// A binary extension on something that cannot be read as a file.
+    BinarySkip,
+    /// `includeDefaultExemptPaths`.
     QuietSkip,
     CoverageSkip(&'static str),
 }
@@ -116,14 +127,18 @@ enum Eligibility {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineRead {
     Complete,
-    /// Preserve ASCII findings in non-UTF-8 data without claiming full coverage.
+    /// Keep the findings, without claiming full coverage.
     Partial(&'static str),
     /// Not fully scanned; findings from the partial read are discarded.
     Skipped(&'static str),
 }
 
 enum LinesEnd {
-    Complete { bytes: u64, replaced: bool },
+    Complete {
+        bytes: u64,
+        replaced: bool,
+        utf16: bool,
+    },
     NonUtf8,
     OverLimit,
 }
@@ -132,6 +147,8 @@ enum LinesEnd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ContentLoad {
     Text(String),
+    /// Scanned, but reported as a coverage skip as well.
+    Partial(String, &'static str),
     CoverageSkip(&'static str),
 }
 
@@ -189,6 +206,74 @@ fn lfs_pointer_lines<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
         }
     }
     oid && size
+}
+
+pub(crate) const UTF16_SKIP: &str =
+    "looks like UTF-16 text without a byte order mark; not fully inspected";
+
+/// Looks for ASCII text in UTF-16 without a byte order mark: letters that
+/// alternate with NUL bytes. Such bytes are also valid UTF-8, so without this
+/// check the content would count as scanned although no word in it can match.
+/// The bytes are still scanned as they are, because a file of NUL separated
+/// fields can look the same.
+///
+/// Reported: two such letters at the very start, four in a row anywhere, or a
+/// UTF-16 CR LF. One or two one-letter fields between NUL bytes, and binary
+/// numbers, are not enough.
+#[derive(Default)]
+pub(crate) struct Utf16Detector {
+    /// Bytes fed so far.
+    seen: usize,
+    /// Length of the alternation that ends at the last byte.
+    run: usize,
+    /// The last four bytes.
+    last: [u8; 4],
+    found: bool,
+}
+
+impl Utf16Detector {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        if self.found {
+            return;
+        }
+        let is_text = |byte: u8| matches!(byte, b'\t' | b'\r' | b'\n' | b' '..=b'~');
+        // Without a NUL only the last byte can matter for what follows.
+        let skipped = if bytes.contains(&0) {
+            0
+        } else {
+            bytes.len().saturating_sub(1)
+        };
+        if skipped > 0 {
+            self.seen += skipped;
+            self.run = 0;
+            self.last = [b' '; 4];
+        }
+        for &byte in &bytes[skipped..] {
+            let previous = self.last[3];
+            self.run = match byte {
+                0 if self.run > 0 && previous != 0 => self.run + 1,
+                0 => 1,
+                _ if !is_text(byte) => 0,
+                _ if self.run > 0 && previous == 0 => self.run + 1,
+                _ => 1,
+            };
+            self.last = [self.last[1], self.last[2], self.last[3], byte];
+            self.seen += 1;
+            if self.run >= 8
+                || (self.run == 4 && self.seen == 4)
+                || matches!(&self.last, b"\r\0\n\0" | b"\0\r\0\n")
+            {
+                self.found = true;
+                return;
+            }
+        }
+    }
+}
+
+pub(crate) fn is_utf16_without_mark(content: &[u8]) -> bool {
+    let mut detector = Utf16Detector::default();
+    detector.feed(content);
+    detector.found
 }
 
 /// Whether in-memory content is a Git LFS pointer rather than real content.
@@ -421,6 +506,7 @@ pub fn files_for_mode(mode: ScanMode, cwd: &Path) -> Result<Vec<String>> {
         ScanMode::FilesFromList => bail!("--files-from-list requires an explicit list path"),
         ScanMode::History => bail!("history uses reachable Git objects"),
         ScanMode::Paths => bail!("path mode requires --path or --path-from"),
+        ScanMode::CommitMsg => bail!("a commit message is read from the file that Git names"),
     }
 }
 
@@ -492,9 +578,10 @@ fn path_watchlist_hits(
 }
 
 /// Like [`path_watchlist_hits`], with every part of the (slash-separated) name
-/// that holds the hit's word. The matcher reports a word once per name, so
-/// the parts cover every occurrence, not just the reported one; a part is the
-/// name up to the end of the component that holds the end of an occurrence.
+/// that holds the hit's word. A word is reported once per name (and once for each
+/// other spelling of it, so that the report can hide them all), so the parts
+/// cover every occurrence, not just the reported one; a part is the name up to
+/// the end of the component that holds the end of an occurrence.
 fn path_watchlist_spans(
     name: &str,
     file: &str,
@@ -513,8 +600,10 @@ fn path_watchlist_spans(
     } else {
         name.clone()
     };
+    let mut seen = HashSet::new();
     matcher
-        .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
+        .occurrences_with_boundary(&haystack, config.noise.short_needle_max_length)
+        .filter(|(item, span)| seen.insert((item.needle.as_str(), &haystack[span.clone()])))
         .filter(|(item, _)| keep_unless_scoped(&item.needle, scoped, scoped_allowed))
         .map(|(item, span)| {
             let parts = occurrence_parts(&name, &haystack, &item.needle, matcher, config);
@@ -599,7 +688,8 @@ pub(crate) fn name_hit_in_head(
         name.clone()
     };
     let needle = crate::watchlist::normalize_needle(matched, case_insensitive);
-    let parts = occurrence_parts(&name, &haystack, &needle, matcher, config);
+    let needle = matcher.needle_of(&needle);
+    let parts = occurrence_parts(&name, &haystack, needle, matcher, config);
     if parts.is_empty() {
         return path_in_head(file, cwd);
     }
@@ -1016,6 +1106,12 @@ pub fn path_is_exempt(path: &str, exempt: &str) -> bool {
     if exempt.is_empty() {
         return false;
     }
+    // `generated/../note.txt` (possible only for a `--path` target) is not in
+    // `generated/`, and a link before `..` makes its real place unknowable from
+    // the text, so such a path is never exempt.
+    if path.split('/').any(|component| component == "..") {
+        return false;
+    }
     if path == exempt {
         return true;
     }
@@ -1026,13 +1122,16 @@ pub fn path_is_exempt(path: &str, exempt: &str) -> bool {
 }
 
 fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eligibility {
+    if mode == ScanMode::CommitMsg {
+        return Eligibility::Scan(ScanKind::WatchlistOnly);
+    }
     // Only the built-in exemptions skip a file outright, and path mode does not
     // use them. Explicit `exemptPaths` fall through to the WatchlistOnly kind
     // below in every mode.
     if mode != ScanMode::Paths
         && config
             .default_exempt_paths()
-            .any(|exempt| path_is_exempt(path, exempt))
+            .any(|exempt| in_configured_place(path, cwd, config, exempt))
     {
         return Eligibility::QuietSkip;
     }
@@ -1059,14 +1158,9 @@ fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eli
     }
     let normalized = native_exemption_path(path);
     let lower = normalized.to_ascii_lowercase();
-    // Binaries are never scanned for either pattern class.
-
-    if BINARY_EXTENSIONS
+    let binary_name = BINARY_EXTENSIONS
         .iter()
-        .any(|extension| lower.ends_with(extension))
-    {
-        return Eligibility::QuietSkip;
-    }
+        .any(|extension| lower.ends_with(extension));
     let filename = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -1088,7 +1182,7 @@ fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eli
         }
     } else if config
         .all_exempt_paths()
-        .any(|exempt| path_is_exempt(&normalized, exempt))
+        .any(|exempt| in_configured_place(&normalized, cwd, config, exempt))
     {
         ScanKind::WatchlistOnly
     } else if SKIP_FILENAMES.contains(&filename) && !config.require_watchlists {
@@ -1097,41 +1191,79 @@ fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eli
         ScanKind::Full
     };
 
+    let scan = if binary_name {
+        Eligibility::ScanIfText(kind)
+    } else {
+        Eligibility::Scan(kind)
+    };
+    let skip = |reason| {
+        if binary_name {
+            Eligibility::BinarySkip
+        } else {
+            Eligibility::CoverageSkip(reason)
+        }
+    };
     // Staged mode reads index blobs; worktree size/symlink checks would false-skip.
     if mode == ScanMode::Staged {
-        return Eligibility::Scan(kind);
+        return scan;
     }
     let joined = cwd.join(path);
     let metadata = match fs::symlink_metadata(&joined) {
         Ok(metadata) => metadata,
-        Err(_) => return Eligibility::CoverageSkip("missing or unreadable metadata"),
+        Err(_) => return skip("missing or unreadable metadata"),
     };
     if is_link(&metadata) {
-        return Eligibility::CoverageSkip("symlink or reparse point");
+        return skip("symlink or reparse point");
     }
     if !metadata.is_file() {
-        return Eligibility::CoverageSkip("non-regular target");
+        return skip("non-regular target");
     }
     if config
         .max_file_size
         .is_some_and(|limit| metadata.len() > limit)
     {
-        return Eligibility::CoverageSkip("oversize");
+        return skip("oversize");
     }
-    Eligibility::Scan(kind)
+    scan
 }
 
 fn configured_path_exempt(path: &str, cwd: &Path, config: &Config) -> bool {
     config
         .exempt_paths
         .iter()
-        .any(|exempt| in_configured_place(path, cwd, exempt))
+        .any(|exempt| in_configured_place(path, cwd, config, exempt))
+}
+
+/// `path` relative to the directory that holds the config, for a scan in
+/// `subdirectory` below it. `None` for a path that leaves the working directory:
+/// where it really lies is not known from the text.
+fn path_from_config_root(path: &str, cwd: &Path, subdirectory: &str) -> Option<String> {
+    use std::path::Component;
+    let path = Path::new(path);
+    let mut full = subdirectory.to_owned();
+    for part in path.strip_prefix(cwd).unwrap_or(path).components() {
+        match part {
+            Component::Normal(name) => {
+                full.push('/');
+                full.push_str(name.to_str()?);
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(full)
 }
 
 /// Whether `path` is a configured file or lies in a configured directory (trailing
 /// `/`), judged on the path as given and, for `--path` targets under `cwd`, on the
-/// part below `cwd`.
-fn in_configured_place(path: &str, cwd: &Path, place: &str) -> bool {
+/// part below `cwd`. With the root config used from a subdirectory, only the path
+/// from the root counts, so an entry for `generated/` at the root does not reach
+/// `packages/a/generated/`.
+fn in_configured_place(path: &str, cwd: &Path, config: &Config, place: &str) -> bool {
+    if !config.scan_subdirectory.is_empty() {
+        return path_from_config_root(path, cwd, &config.scan_subdirectory)
+            .is_some_and(|path| path_is_exempt(&path, place));
+    }
     path_is_exempt(path, place)
         || Path::new(path)
             .strip_prefix(cwd)
@@ -1151,7 +1283,7 @@ fn scoped_allowed_names(path: &str, cwd: &Path, config: &Config) -> HashSet<Stri
             entry
                 .paths
                 .iter()
-                .any(|place| in_configured_place(path, cwd, place))
+                .any(|place| in_configured_place(path, cwd, config, place))
         })
         .map(|entry| {
             crate::watchlist::normalize_needle(
@@ -1205,72 +1337,18 @@ fn stale_scoped_allow_warning(config: &Config, matcher: &WatchlistMatcher) -> Op
     }
 }
 
-/// Size-probe every staged blob with a single `git cat-file --batch-check` instead
-/// of one process per file, halving the child processes a pre-commit hook spawns
-/// (F-A05). Returns `None` when the batch probe is unavailable (`-Z` needs git
-/// 2.42) so the caller falls back to the per-file probe. Only the *size probe* is
-/// batched: blob content is still read per file, leaving the security-critical
-/// read path unchanged.
-fn staged_blob_sizes(paths: &[String], cwd: &Path) -> Option<HashMap<String, u64>> {
-    let git = git_program().ok()?;
-    let mut child = Command::new(git)
-        .args([
-            "--no-replace-objects",
-            "-c",
-            "core.quotepath=false",
-            "cat-file",
-            "--batch-check",
-            "-Z",
-        ])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdin = child.stdin.take()?;
-    let specs: Vec<String> = paths.iter().map(|path| format!(":0:{path}")).collect();
-    // Write from a separate thread: git streams records back while we are still
-    // writing, so writing everything first would deadlock on a full pipe buffer
-    // exactly in the large-staged-set case this optimizes.
-    let writer = std::thread::spawn(move || {
-        for spec in specs {
-            if stdin.write_all(spec.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
-                return;
-            }
-        }
-    });
-    let output = child.wait_with_output().ok()?;
-    let _ = writer.join();
-    if !output.status.success() {
-        return None;
-    }
-    // Records come back in input order, so zip them with the requested paths.
-    let records = output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty());
-    let mut sizes = HashMap::new();
-    for (path, record) in paths.iter().zip(records) {
-        let Ok(record) = std::str::from_utf8(record) else {
-            continue;
-        };
-        // "<oid> <type> <size>" for a resolved blob; "<spec> missing" otherwise.
-        let fields: Vec<&str> = record.split_whitespace().collect();
-        if fields.len() == 3 {
-            if let Ok(size) = fields[2].parse::<u64>() {
-                sizes.insert(path.clone(), size);
-            }
-        }
-    }
-    Some(sizes)
+/// Whether the start of a file (possibly cut inside a character) cannot be text.
+fn starts_as_binary(head: &[u8]) -> bool {
+    head.contains(&0) || std::str::from_utf8(head).is_err_and(|error| error.error_len().is_some())
 }
 
 /// Feed `reader` to `on_line` one line at a time, split exactly like
 /// `str::lines`, so memory is bounded by the longest line instead of the file.
+/// With `only_text`, a NUL byte ends the read like invalid UTF-8 does.
 fn for_each_line(
     mut reader: impl BufRead,
     lossy: bool,
+    only_text: bool,
     limit: Option<u64>,
     on_line: &mut dyn FnMut(usize, &str),
 ) -> std::io::Result<LinesEnd> {
@@ -1278,16 +1356,29 @@ fn for_each_line(
     let mut bytes = 0u64;
     let mut replaced = false;
     let mut line_number = 0usize;
+    let mut utf16 = Utf16Detector::default();
+    // A large binary can lack line ends, so look before holding a whole line.
+    if only_text && starts_as_binary(reader.fill_buf()?) {
+        return Ok(LinesEnd::NonUtf8);
+    }
     loop {
         buffer.clear();
         let read = reader.read_until(b'\n', &mut buffer)?;
         if read == 0 {
-            return Ok(LinesEnd::Complete { bytes, replaced });
+            return Ok(LinesEnd::Complete {
+                bytes,
+                replaced,
+                utf16: utf16.found,
+            });
         }
         bytes += read as u64;
         if limit.is_some_and(|limit| bytes > limit) {
             return Ok(LinesEnd::OverLimit);
         }
+        if only_text && buffer.contains(&0) {
+            return Ok(LinesEnd::NonUtf8);
+        }
+        utf16.feed(&buffer);
         line_number += 1;
         let mut line = buffer.as_slice();
         if let Some(rest) = line.strip_suffix(b"\n") {
@@ -1295,7 +1386,7 @@ fn for_each_line(
         }
         match std::str::from_utf8(line) {
             Ok(text) => on_line(line_number, text),
-            Err(_) if lossy => {
+            Err(_) if lossy && !only_text => {
                 replaced = true;
                 on_line(line_number, &String::from_utf8_lossy(line));
             }
@@ -1314,13 +1405,13 @@ fn read_scan_lines(
     mode: ScanMode,
     path: &str,
     cwd: &Path,
+    only_text: bool,
     max_file_size: Option<u64>,
-    _staged_sizes: Option<&HashMap<String, u64>>,
     on_line: &mut dyn FnMut(usize, &str),
 ) -> LineRead {
     if mode == ScanMode::Staged {
         // Index blob, not worktree — pre-commit must gate what will be committed.
-        return read_staged_lines(path, cwd, max_file_size, on_line);
+        return read_staged_lines(path, cwd, only_text, max_file_size, on_line);
     }
     let file = match fs::File::open(cwd.join(path)) {
         Ok(file) => file,
@@ -1329,11 +1420,11 @@ fn read_scan_lines(
     let size = file.metadata().map_or(u64::MAX, |metadata| metadata.len());
     let reader = BufReader::new(file.take(read_cap(max_file_size)));
     read_unless_lfs_pointer(size, on_line, |on_line| {
-        match for_each_line(reader, mode == ScanMode::Paths, max_file_size, on_line) {
-            Ok(LinesEnd::Complete {
-                replaced: false, ..
-            }) => LineRead::Complete,
+        let lossy = mode == ScanMode::Paths;
+        match for_each_line(reader, lossy, only_text, max_file_size, on_line) {
             Ok(LinesEnd::Complete { replaced: true, .. }) => LineRead::Partial("non-UTF-8 content"),
+            Ok(LinesEnd::Complete { utf16: true, .. }) => LineRead::Partial(UTF16_SKIP),
+            Ok(LinesEnd::Complete { .. }) => LineRead::Complete,
             Ok(LinesEnd::OverLimit) => LineRead::Skipped("oversize content"),
             Ok(LinesEnd::NonUtf8) => LineRead::Skipped("non-UTF-8 content"),
             Err(_) => LineRead::Skipped("unreadable content"),
@@ -1344,67 +1435,26 @@ fn read_scan_lines(
 fn read_staged_lines(
     path: &str,
     cwd: &Path,
+    only_text: bool,
     max_file_size: Option<u64>,
     on_line: &mut dyn FnMut(usize, &str),
 ) -> LineRead {
     const UNREADABLE: &str = "unreadable or non-UTF-8 staged blob";
-    let literal = format!(":(literal){path}");
-    let listing = match run_git(&["ls-files", "--stage", "-z", "--", &literal], cwd) {
-        Ok(listing) => listing,
-        Err(_) => return LineRead::Skipped("unreadable staged entry"),
-    };
-    let mut entries = listing.split('\0').filter(|entry| !entry.is_empty());
-    let entry = entries.next().unwrap_or_default();
-    let Some((header, entry_path)) = entry.split_once('\t') else {
-        return LineRead::Skipped("missing staged entry");
-    };
-    let fields: Vec<_> = header.split_whitespace().collect();
-    if entries.next().is_some()
-        || entry_path != path
-        || fields.len() != 3
-        || !matches!(fields[0], "100644" | "100755")
-        || fields[2] != "0"
-        || !matches!(fields[1].len(), 40 | 64)
-        || !fields[1].bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return LineRead::Skipped("non-regular or unmerged staged entry");
-    }
-    // Bind type, size and contents to the same immutable index object.
-    let oid = fields[1];
-    let Some(size) = run_git(&["cat-file", "-s", oid], cwd)
-        .ok()
-        .and_then(|size| size.trim().parse::<u64>().ok())
-    else {
-        return LineRead::Skipped("unreadable staged blob");
+    let (oid, size) = match staged_blob(path, cwd) {
+        Ok(blob) => blob,
+        Err(reason) => return LineRead::Skipped(reason),
     };
     if max_file_size.is_some_and(|limit| size > limit) {
         return LineRead::Skipped("oversize staged blob");
     }
-    let Ok(git) = git_program() else {
-        return LineRead::Skipped(UNREADABLE);
-    };
-    let spawned = Command::new(git)
-        .args([
-            "--no-replace-objects",
-            "-c",
-            "core.quotepath=false",
-            "cat-file",
-            "blob",
-            oid,
-        ])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = spawned else {
+    let Some(mut child) = spawn_cat_blob(&oid, cwd) else {
         return LineRead::Skipped(UNREADABLE);
     };
     read_unless_lfs_pointer(size, on_line, |on_line| {
         let ended = child.stdout.take().map(|stdout| {
             // Reading one byte past the probed size detects any mismatch.
             let reader = BufReader::new(stdout.take(size.saturating_add(1)));
-            for_each_line(reader, false, None, on_line)
+            for_each_line(reader, false, only_text, None, on_line)
         });
         if !ended
             .as_ref()
@@ -1418,11 +1468,99 @@ fn read_staged_lines(
             .as_ref()
             .is_some_and(|ended| staged_read_complete(ended, size, exited))
         {
-            LineRead::Complete
+            if matches!(ended, Some(Ok(LinesEnd::Complete { utf16: true, .. }))) {
+                LineRead::Partial(UTF16_SKIP)
+            } else {
+                LineRead::Complete
+            }
         } else {
             LineRead::Skipped(UNREADABLE)
         }
     })
+}
+
+/// The object and size of a regular staged file.
+fn staged_blob(path: &str, cwd: &Path) -> std::result::Result<(String, u64), &'static str> {
+    let literal = format!(":(literal){path}");
+    let listing = run_git(&["ls-files", "--stage", "-z", "--", &literal], cwd)
+        .map_err(|_| "unreadable staged entry")?;
+    let mut entries = listing.split('\0').filter(|entry| !entry.is_empty());
+    let entry = entries.next().unwrap_or_default();
+    let (header, entry_path) = entry.split_once('\t').ok_or("missing staged entry")?;
+    let fields: Vec<_> = header.split_whitespace().collect();
+    if entries.next().is_some()
+        || entry_path != path
+        || fields.len() != 3
+        || !matches!(fields[0], "100644" | "100755")
+        || fields[2] != "0"
+        || !matches!(fields[1].len(), 40 | 64)
+        || !fields[1].bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("non-regular or unmerged staged entry");
+    }
+    // Bind type, size and contents to the same immutable index object.
+    let oid = fields[1];
+    let size = run_git(&["cat-file", "-s", oid], cwd)
+        .ok()
+        .and_then(|size| size.trim().parse::<u64>().ok())
+        .ok_or("unreadable staged blob")?;
+    Ok((oid.to_owned(), size))
+}
+
+fn spawn_cat_blob(oid: &str, cwd: &Path) -> Option<std::process::Child> {
+    Command::new(git_program().ok()?)
+        .args([
+            "--no-replace-objects",
+            "-c",
+            "core.quotepath=false",
+            "cat-file",
+            "blob",
+            oid,
+        ])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Feed the bytes of a scan target to `on_bytes` once more. False when they
+/// could not all be read.
+fn reread(
+    mode: ScanMode,
+    path: &str,
+    cwd: &Path,
+    max_file_size: Option<u64>,
+    on_bytes: &mut dyn FnMut(&[u8]),
+) -> bool {
+    let mut pump = |mut reader: Box<dyn Read>| -> std::io::Result<()> {
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(read) => on_bytes(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    if mode != ScanMode::Staged {
+        return fs::File::open(cwd.join(path))
+            .and_then(|file| pump(Box::new(file.take(read_cap(max_file_size)))))
+            .is_ok();
+    }
+    let Some(mut child) = staged_blob(path, cwd)
+        .ok()
+        .and_then(|(oid, _)| spawn_cat_blob(&oid, cwd))
+    else {
+        return false;
+    };
+    let read = child
+        .stdout
+        .take()
+        .is_some_and(|stdout| pump(Box::new(stdout)).is_ok());
+    child.wait().is_ok_and(|status| status.success()) && read
 }
 
 /// A staged blob counts as scanned only when exactly the probed number of
@@ -1585,7 +1723,10 @@ fn watchlist_hits(
     };
     matcher
         .matches_spanned_with_boundary(&haystack, config.noise.short_needle_max_length)
-        .filter(|(item, _)| !directives.allows(&item.needle))
+        // A directive can name the term as the list or as this line spells it.
+        .filter(|(item, span)| {
+            !directives.allows(&item.needle) && !directives.allows(&line[span.clone()])
+        })
         .filter(|(item, _)| keep_unless_scoped(&item.needle, scoped, scoped_allowed))
         .map(|(item, span)| ScanHit {
             blob_oid: None,
@@ -1604,7 +1745,11 @@ fn watchlist_hits(
 
 struct FileScanOutcome {
     hits: Vec<ScanHit>,
+    /// Hits in the content read as UTF-16, with the lines Git counts for them.
+    utf16_hits: Vec<(Range<usize>, ScanHit)>,
     coverage_skip: Option<&'static str>,
+    /// A binary extension, and the content is not text either.
+    binary: bool,
     /// Content hits dropped by `allow.namesInPaths`.
     scoped_allowed: usize,
 }
@@ -1616,7 +1761,6 @@ struct ScanContext<'a> {
     config: &'a Config,
     matcher: &'a WatchlistMatcher,
     patterns: &'a [StructuralPattern],
-    staged_sizes: Option<&'a HashMap<String, u64>>,
     snapshot: Option<&'a BTreeMap<String, ContentLoad>>,
 }
 
@@ -1624,6 +1768,7 @@ fn scan_file(
     context: &ScanContext<'_>,
     target: &ScanTarget,
     kind: ScanKind,
+    only_text: bool,
     scoped: &HashSet<String>,
 ) -> Result<FileScanOutcome> {
     let (path, display) = (target.path.as_str(), target.display.as_str());
@@ -1632,7 +1777,9 @@ fn scan_file(
     let patterns = context.patterns;
     let mut hits = Vec::new();
     let mut scoped_allowed = 0usize;
+    let mut hint = Utf16Hint::default();
     let mut on_line = |line_number: usize, line: &str| {
+        hint.see(line);
         let directives = LineDirectives::new(line, config);
         let keys = LineKeys::new(line);
         if kind.wants_watchlist() {
@@ -1654,8 +1801,9 @@ fn scan_file(
         for pattern in patterns {
             let mut seen = HashSet::new();
             for found in pattern.regex.find_iter(line) {
-                let matched = found.as_str();
-                if !pattern.valid_span(line, found.range())
+                let span = pattern.value_span(line, found.range());
+                let matched = &line[span.clone()];
+                if !pattern.valid_span(line, span.clone())
                     || pattern.is_allowed(matched, config)
                     || directives.allows(matched)
                     || !seen.insert(matched)
@@ -1667,7 +1815,7 @@ fn scan_file(
                     file: display.to_owned(),
                     line_number,
                     matched: matched.to_owned(),
-                    variable: keys.variable_at(found.start()),
+                    variable: keys.variable_at(span.start),
                     source: format!("structural: {}", pattern.name),
                     kind: HitKind::Structural,
                     suggestion: pattern.suggestion.clone(),
@@ -1675,37 +1823,99 @@ fn scan_file(
             }
         }
     };
-    let read = match context.snapshot.and_then(|snapshot| snapshot.get(path)) {
-        Some(ContentLoad::Text(content)) => {
+    let mut read = match context.snapshot.and_then(|snapshot| snapshot.get(path)) {
+        Some(ContentLoad::Text(content) | ContentLoad::Partial(content, _))
+            if only_text && content.contains('\0') =>
+        {
+            LineRead::Skipped("binary content")
+        }
+        Some(load @ (ContentLoad::Text(content) | ContentLoad::Partial(content, _))) => {
             for (index, line) in content.lines().enumerate() {
                 on_line(index + 1, line);
             }
-            LineRead::Complete
+            match load {
+                ContentLoad::Partial(_, reason) => LineRead::Partial(reason),
+                _ => LineRead::Complete,
+            }
         }
         Some(ContentLoad::CoverageSkip(reason)) => LineRead::Skipped(reason),
         None => read_scan_lines(
             context.mode,
             path,
             context.cwd,
+            only_text,
             config.max_file_size,
-            context.staged_sizes,
             &mut on_line,
         ),
     };
+    let mut utf16_hits = Vec::new();
+    // Content that is not UTF-8 is already reported as a coverage skip.
+    if kind.wants_watchlist()
+        && hint.wants_utf16()
+        && matches!(read, LineRead::Complete | LineRead::Partial(UTF16_SKIP))
+    {
+        let mut on_line = |line: Utf16Line| {
+            if hint.accepts(&line.text) {
+                let found = watchlist_hits(
+                    &line.text,
+                    &LineKeys::new(&line.text),
+                    &LineDirectives::new(&line.text, config),
+                    display,
+                    line.number,
+                    matcher,
+                    config,
+                    scoped,
+                    &mut scoped_allowed,
+                );
+                utf16_hits.extend(found.into_iter().map(|hit| (line.git_lines.clone(), hit)));
+            }
+        };
+        let mut orders = [Utf16Lines::new(false), Utf16Lines::new(true)];
+        let mut on_bytes = |bytes: &[u8]| {
+            for order in &mut orders {
+                order.feed(bytes, &mut on_line);
+            }
+        };
+        let complete = match context.snapshot.and_then(|snapshot| snapshot.get(path)) {
+            Some(ContentLoad::Text(content) | ContentLoad::Partial(content, _)) => {
+                on_bytes(content.as_bytes());
+                true
+            }
+            _ => reread(
+                context.mode,
+                path,
+                context.cwd,
+                config.max_file_size,
+                &mut on_bytes,
+            ),
+        };
+        for order in &mut orders {
+            order.finish(&mut on_line);
+        }
+        if !complete {
+            read = LineRead::Partial("unreadable content");
+        }
+    }
     Ok(match read {
         LineRead::Complete => FileScanOutcome {
             hits,
+            utf16_hits,
             coverage_skip: None,
+            binary: false,
             scoped_allowed,
         },
         LineRead::Partial(reason) => FileScanOutcome {
             hits,
+            utf16_hits,
             coverage_skip: Some(reason),
+            binary: false,
             scoped_allowed,
         },
         LineRead::Skipped(reason) => FileScanOutcome {
             hits: Vec::new(),
-            coverage_skip: Some(reason),
+            utf16_hits: Vec::new(),
+            coverage_skip: (!only_text).then_some(reason),
+            binary: only_text,
             scoped_allowed: 0,
         },
     })
@@ -1754,6 +1964,35 @@ pub(crate) fn scan_snapshot(
     )
 }
 
+/// Compare a commit message with the watchlist. It has no path, so nothing that
+/// depends on one applies, and no inline directive: that would be published in the
+/// message together with the term it names.
+pub(crate) fn scan_message(
+    content: ContentLoad,
+    cwd: &Path,
+    config: &Config,
+    matcher: &WatchlistMatcher,
+    warnings: Vec<String>,
+) -> Result<ScanResult> {
+    let mut config = config.clone();
+    config.allow.disallow_inline_allow = true;
+    let target = ScanTarget {
+        path: String::new(),
+        display: "commit message".to_owned(),
+        name: String::new(),
+    };
+    scan_targets_inner(
+        ScanMode::CommitMsg,
+        vec![target],
+        cwd,
+        &config,
+        matcher,
+        &[],
+        warnings,
+        Some(&BTreeMap::from([(String::new(), content)])),
+    )
+}
+
 /// Like `scan_paths`, but findings and skip warnings name each target by its
 /// `display` path.
 pub fn scan_targets(
@@ -1785,8 +2024,11 @@ fn scan_targets_inner(
     let mut warnings = warnings;
     let mut coverage_skips = 0usize;
     let mut scoped_allowed_hits = 0usize;
-    // Each file keeps the `allow.namesInPaths` terms allowed at its place.
-    let mut files: Vec<(ScanTarget, ScanKind, HashSet<String>)> = Vec::new();
+    let mut skipped_binary = 0usize;
+    let mut skipped_built_in_exempt = 0usize;
+    // Each file keeps whether it is scanned only as text (a binary extension)
+    // and the `allow.namesInPaths` terms allowed at its place.
+    let mut files: Vec<(ScanTarget, ScanKind, bool, HashSet<String>)> = Vec::new();
     // File and directory names are matched for every target, including ones
     // whose content is skipped (binaries, lockfiles, exemptions, coverage skips).
     // Each name hit carries the parts of the path that hold its word (a
@@ -1804,8 +2046,10 @@ fn scan_targets_inner(
             &mut scoped_allowed_hits,
         ));
         match classify_path(&target.path, cwd, config, mode) {
-            Eligibility::Scan(kind) => files.push((target, kind, scoped)),
-            Eligibility::QuietSkip => {}
+            Eligibility::Scan(kind) => files.push((target, kind, false, scoped)),
+            Eligibility::ScanIfText(kind) => files.push((target, kind, true, scoped)),
+            Eligibility::BinarySkip => skipped_binary += 1,
+            Eligibility::QuietSkip => skipped_built_in_exempt += 1,
             Eligibility::CoverageSkip(reason) => {
                 coverage_skips += 1;
 
@@ -1813,39 +2057,38 @@ fn scan_targets_inner(
             }
         }
     }
-    // One batched size probe for the whole staged set instead of one per file.
-    let staged_sizes = if mode == ScanMode::Staged && snapshot.is_none() && !files.is_empty() {
-        let staged: Vec<String> = files
-            .iter()
-            .map(|(target, _, _)| target.path.clone())
-            .collect();
-        staged_blob_sizes(&staged, cwd)
-    } else {
-        None
-    };
     let context = ScanContext {
         mode,
         cwd,
         config,
         matcher,
         patterns,
-        staged_sizes: staged_sizes.as_ref(),
         snapshot,
     };
     let outcomes: Result<Vec<FileScanOutcome>> = if files.len() <= 4 {
         files
             .iter()
-            .map(|(target, kind, scoped)| scan_file(&context, target, *kind, scoped))
+            .map(|(target, kind, only_text, scoped)| {
+                scan_file(&context, target, *kind, *only_text, scoped)
+            })
             .collect()
     } else {
         files
             .par_iter()
-            .map(|(target, kind, scoped)| scan_file(&context, target, *kind, scoped))
+            .map(|(target, kind, only_text, scoped)| {
+                scan_file(&context, target, *kind, *only_text, scoped)
+            })
             .collect()
     };
     let mut hits = Vec::new();
     let mut scanned = 0usize;
-    for ((target, _kind, _), outcome) in files.iter().zip(outcomes?) {
+    let mut read = Vec::with_capacity(files.len());
+    for ((target, ..), outcome) in files.iter().zip(outcomes?) {
+        if outcome.binary {
+            skipped_binary += 1;
+            continue;
+        }
+        read.push(target);
         if let Some(reason) = outcome.coverage_skip {
             coverage_skips += 1;
             warnings.push(format!("WARN: skipped {} ({reason})", target.display));
@@ -1853,7 +2096,14 @@ fn scan_targets_inner(
             scanned += 1;
         }
         scoped_allowed_hits += outcome.scoped_allowed;
-        hits.extend(outcome.hits);
+        // Each hit keeps the lines that the staged baseline asks about.
+        hits.extend(
+            outcome
+                .hits
+                .into_iter()
+                .map(|hit| (hit.line_number..hit.line_number + 1, hit)),
+        );
+        hits.extend(outcome.utf16_hits);
     }
     if coverage_skips > 0 {
         warnings.push(format!(
@@ -1865,16 +2115,16 @@ fn scan_targets_inner(
     if baseline_applied {
         let mut added = HashMap::new();
         // Validate every scanned file, even when no hit happened to be found.
-        for (target, _, _) in &files {
+        for target in read {
             added.insert(
                 target.display.clone(),
                 staged_added_lines(&target.path, cwd)?,
             );
         }
-        hits.retain(|hit| {
+        hits.retain(|(git_lines, hit)| {
             let keep = added
                 .get(&hit.file)
-                .is_some_and(|lines| lines.contains(hit.line_number));
+                .is_some_and(|lines| lines.overlap(git_lines));
             if !keep {
                 baseline_suppressed_hits += 1;
             }
@@ -1893,7 +2143,7 @@ fn scan_targets_inner(
             found.push(hit);
         }
     }
-    found.append(&mut hits);
+    found.extend(hits.into_iter().map(|(_, hit)| hit));
     let hits = found;
     warnings.extend(stale_scoped_allow_warning(config, matcher));
     Ok(ScanResult {
@@ -1906,6 +2156,8 @@ fn scan_targets_inner(
         total_files,
         exempt_or_skipped: total_files - scanned,
         coverage_skips,
+        skipped_binary,
+        skipped_built_in_exempt,
         watchlist_needles: matcher.len(),
         structural_patterns: patterns.len(),
         hits,
@@ -1931,9 +2183,11 @@ impl AddedLines {
         Self(merged)
     }
 
-    fn contains(&self, line: usize) -> bool {
-        let index = self.0.partition_point(|range| range.end <= line);
-        self.0.get(index).is_some_and(|range| range.contains(&line))
+    fn overlap(&self, lines: &Range<usize>) -> bool {
+        let index = self.0.partition_point(|range| range.end <= lines.start);
+        self.0
+            .get(index)
+            .is_some_and(|range| range.start < lines.end)
     }
 }
 
@@ -2040,6 +2294,7 @@ mod tests {
             Ok(LinesEnd::Complete {
                 bytes,
                 replaced: false,
+                utf16: false,
             })
         };
         assert!(staged_read_complete(&complete(10), 10, true));
@@ -2066,11 +2321,13 @@ mod tests {
         let added = AddedLines::new(vec![5..7, 1..3, 2..4, 10..10]);
         assert_eq!(added.0, [1..4, 5..7]);
         for line in [1, 2, 3, 5, 6] {
-            assert!(added.contains(line), "{line}");
+            assert!(added.overlap(&(line..line + 1)), "{line}");
         }
         for line in [0, 4, 7, 10] {
-            assert!(!added.contains(line), "{line}");
+            assert!(!added.overlap(&(line..line + 1)), "{line}");
         }
+        assert!(added.overlap(&(4..6)) && added.overlap(&(0..9)));
+        assert!(!added.overlap(&(7..10)));
     }
 
     #[test]

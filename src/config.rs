@@ -203,7 +203,7 @@ impl Default for StructuralConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AllowConfig {
     pub names: Vec<String>,
@@ -225,6 +225,26 @@ pub struct AllowConfig {
     /// everywhere else, and other terms still block inside those paths.
     #[serde(rename = "namesInPaths", deserialize_with = "list_without_echo")]
     pub names_in_paths: Vec<NameInPathsAllow>,
+}
+
+/// Also the values of the fields that an `allow` object in a config leaves out.
+impl Default for AllowConfig {
+    fn default() -> Self {
+        Self {
+            names: Vec::new(),
+            emails: Vec::new(),
+            email_domains: vec![
+                "example.com".to_owned(),
+                "users.noreply.github.com".to_owned(),
+            ],
+            domains: Vec::new(),
+            ipv4: Vec::new(),
+            private_repos: Vec::new(),
+            disallow_bare_allow: false,
+            disallow_inline_allow: false,
+            names_in_paths: Vec::new(),
+        }
+    }
 }
 
 /// One `allow.namesInPaths` entry: a watchlist term, the repository-relative files or
@@ -293,6 +313,9 @@ pub struct NoiseConfig {
     /// Match ASCII letters case-insensitively (needles and haystack lowercased).
     #[serde(rename = "asciiCaseInsensitive")]
     pub ascii_case_insensitive: bool,
+    /// Match full-width and half-width forms as the same characters.
+    #[serde(rename = "widthInsensitive")]
+    pub width_insensitive: bool,
 }
 
 impl Default for NoiseConfig {
@@ -303,6 +326,7 @@ impl Default for NoiseConfig {
             min_needle_length: 2,
             skip_short_kana_given_names: true,
             ascii_case_insensitive: false,
+            width_insensitive: false,
         }
     }
 }
@@ -335,6 +359,12 @@ pub struct Config {
     /// cause exit 1 so silent holes cannot pass a gate.
     #[serde(rename = "failOnSkip")]
     pub fail_on_skip: bool,
+    /// Not a setting: where the working directory lies below the directory this
+    /// config belongs to (`packages/a`), when a scan there uses the config at the
+    /// repository root. Empty otherwise. `exemptPaths` and `allow.namesInPaths`
+    /// stay relative to the root.
+    #[serde(skip)]
+    pub scan_subdirectory: String,
 }
 
 impl Default for Config {
@@ -343,25 +373,13 @@ impl Default for Config {
             watchlists: Vec::new(),
             require_watchlists: false,
             structural: StructuralConfig::default(),
-            allow: AllowConfig {
-                names: Vec::new(),
-                emails: Vec::new(),
-                email_domains: vec![
-                    "example.com".to_owned(),
-                    "users.noreply.github.com".to_owned(),
-                ],
-                disallow_bare_allow: false,
-                disallow_inline_allow: false,
-                names_in_paths: Vec::new(),
-                domains: Vec::new(),
-                ipv4: Vec::new(),
-                private_repos: Vec::new(),
-            },
+            allow: AllowConfig::default(),
             noise: NoiseConfig::default(),
             exempt_paths: Vec::new(),
             include_default_exempt_paths: false,
             max_file_size: None,
             fail_on_skip: true,
+            scan_subdirectory: String::new(),
         }
     }
 }
@@ -619,7 +637,9 @@ pub fn load_from(
     }
     let text = fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", place("the config", &path)))?;
-    let config: Config = serde_json::from_str(&text).with_context(|| {
+    // Notepad and Windows PowerShell can save UTF-8 with a byte order mark.
+    let json = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let config: Config = serde_json::from_str(json).with_context(|| {
         format!(
             "failed to parse {}; fix the JSON at the position reported below",
             place("the config", &path)

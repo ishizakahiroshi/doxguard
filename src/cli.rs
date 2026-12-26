@@ -1,17 +1,18 @@
 use std::{
     borrow::Cow,
+    ffi::OsString,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
 use aho_corasick::{AhoCorasick, MatchKind};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use crate::{
     config::{self, process_env},
-    patterns,
+    message, patterns,
     scaffold::{self, ActionStatus, ScaffoldAction},
     scan::{self, ScanMode, ScanResult},
     watch, watchlist,
@@ -40,22 +41,24 @@ enum Command {
     ///
     /// Use this to check files before they are committed or published. Read-only: it
     /// never changes files. Pass exactly one mode (--staged, --diff, --all-tracked,
-    /// --history, --packaged, --files-from-list, or --path/--path-from).
+    /// --history, --packaged, --files-from-list, --commit-msg, or --path/--path-from).
     /// Add --block to exit 1 when matches are found. Exit codes: 0 =
     /// clean (or matches reported without --block), 1 = blocked, 2 = usage or
     /// configuration error (the ERROR line says what to change).
     Scan(ScanArgs),
     /// Write a private offline HTML review of staged findings. Requires an ignored output directory.
     Review(ReviewArgs),
-    /// Create a config, pre-commit hook, and structural-only CI workflow.
+    /// Create a config, pre-commit and commit-msg hooks, and structural-only CI workflow.
     ///
-    /// Use this once per repository. Existing files are left unchanged (reported as
-    /// SKIPPED), and no AI instruction file (CLAUDE.md, AGENTS.md) is created or edited.
+    /// Use this once per repository, at its root; it stops in a subdirectory. Existing
+    /// files are left unchanged (reported as SKIPPED), and no AI instruction file (CLAUDE.md, AGENTS.md) is created or edited.
     Init,
-    /// Install a core.hooksPath pre-commit hook (Husky is detected, not overwritten).
+    /// Install core.hooksPath pre-commit and commit-msg hooks (Husky is detected, not overwritten).
     ///
-    /// Use this after cloning, or when commits are not being checked. It is safe to
-    /// run again; an existing hooksPath is left unchanged (reported as SKIPPED).
+    /// Use this after cloning, after updating doxguard, or when commits are not being
+    /// checked. The pre-commit hook scans the staged files, and the commit-msg hook
+    /// compares the commit message with the watchlist. It is safe to run again; an
+    /// existing hooksPath or commit-msg hook is left unchanged (reported as SKIPPED).
     InstallHooks,
     /// Manage the private watchlist (append only).
     ///
@@ -148,6 +151,9 @@ struct ScanArgs {
     /// Scan repository-relative paths listed in a UTF-8 file, including gitignored submissions.
     #[arg(long, value_name = "PATH")]
     files_from_list: Option<PathBuf>,
+    /// Compare a commit message file with the watchlist only, as the commit-msg hook does.
+    #[arg(long, value_name = "FILE")]
+    commit_msg: Option<PathBuf>,
     /// Exit 1 when matches are found.
     #[arg(long)]
     block: bool,
@@ -160,7 +166,7 @@ struct ScanArgs {
     /// Config path. DOXGUARD_CONFIG is used when this option is omitted.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Stricter gate: disallow bare `doxguard: allow`, and fail on coverage skips with `--block`.
+    /// Stricter gate: disallow bare `doxguard: allow`, and fail on coverage skips. Needs --block to exit 1.
     #[arg(long, action = ArgAction::SetTrue)]
     strict: bool,
     /// Include the detected value in output. This may expose private data in logs.
@@ -185,6 +191,8 @@ fn mode(args: &ScanArgs) -> ScanMode {
         ScanMode::History
     } else if args.files_from_list.is_some() {
         ScanMode::FilesFromList
+    } else if args.commit_msg.is_some() {
+        ScanMode::CommitMsg
     } else {
         ScanMode::Packaged
     }
@@ -243,6 +251,24 @@ fn json_report(result: &ScanResult) -> Result<String> {
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
+/// One line on files that were left out without a warning, so that a pass is not
+/// taken to mean that every file was read. Empty when there are none.
+fn contents_not_read(result: &ScanResult) -> String {
+    let parts: Vec<_> = [
+        (result.skipped_binary, "binary"),
+        (result.skipped_built_in_exempt, "built-in exemption"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, reason)| format!("{count} file(s) ({reason})"))
+    .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("Contents not read: {}\n", parts.join(", "))
+    }
+}
+
 fn text_report(result: &ScanResult) -> String {
     let statistics = &result.watchlist_statistics;
     let summary = format!(
@@ -256,12 +282,18 @@ fn text_report(result: &ScanResult) -> String {
         result.baseline_applied,
         result.baseline_suppressed_hits,
         result.scoped_allowed_hits
-    );
+    ) + &contents_not_read(result);
     if result.hits.is_empty() {
         if result.coverage_skips > 0 {
             return format!(
                 "INCOMPLETE: doxguard skipped {} file(s) that could not be scanned (scanned {} of {} files).\n{summary}",
                 result.coverage_skips, result.scanned, result.total_files
+            );
+        }
+        if result.mode == ScanMode::CommitMsg {
+            return format!(
+                "OK: doxguard passed the commit message ({} needles)\n",
+                result.watchlist_needles
             );
         }
         return format!(
@@ -520,6 +552,42 @@ fn print_actions(actions: &[ScaffoldAction]) {
     }
 }
 
+/// `--path` and `--packaged` read the config of the working directory. Without
+/// one, the config at the repository root applies, so a scan of one package does
+/// not run without the watchlist. Returns that root and where `cwd` lies below it.
+fn config_root_above(cwd: &Path) -> Result<Option<(PathBuf, String)>> {
+    let name = config::CONFIG_FILENAME;
+    if cwd.join(name).exists() {
+        return Ok(None);
+    }
+    let Some(root) = scan::repository_root(cwd)
+        .ok()
+        .filter(|root| root.join(name).exists())
+    else {
+        return Ok(None);
+    };
+    // Git and the shell can spell the same directory differently.
+    let subdirectory = cwd
+        .canonicalize()
+        .ok()
+        .zip(root.canonicalize().ok())
+        .and_then(|(cwd, root)| {
+            let below = cwd.strip_prefix(root).ok()?;
+            let parts: Option<Vec<_>> = below
+                .components()
+                .map(|part| part.as_os_str().to_str())
+                .collect();
+            parts.map(|parts| parts.join("/"))
+        })
+        .filter(|subdirectory| !subdirectory.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot place the working directory below the repository root to use its {name}. Pass --config with the path of that file"
+            )
+        })?;
+    Ok(Some((root, subdirectory)))
+}
+
 fn run_scan(args: &ScanArgs) -> Result<u8> {
     let mode_count = [
         args.staged,
@@ -528,6 +596,7 @@ fn run_scan(args: &ScanArgs) -> Result<u8> {
         args.history,
         args.packaged,
         args.files_from_list.is_some(),
+        args.commit_msg.is_some(),
         !args.paths.is_empty() || args.path_from.is_some(),
     ]
     .into_iter()
@@ -535,7 +604,7 @@ fn run_scan(args: &ScanArgs) -> Result<u8> {
     .count();
     if mode_count != 1 {
         anyhow::bail!(
-            "scan requires exactly one mode. Pass exactly one of --staged, --diff, --all-tracked, --history, --packaged, --files-from-list, or --path/--path-from"
+            "scan requires exactly one mode. Pass exactly one of --staged, --diff, --all-tracked, --history, --packaged, --files-from-list, --commit-msg, or --path/--path-from"
         );
     }
     let cwd = std::env::current_dir()?;
@@ -547,11 +616,33 @@ fn run_scan(args: &ScanArgs) -> Result<u8> {
     };
     let explicit_config = args.config.is_some()
         || std::env::var_os("DOXGUARD_CONFIG").is_some_and(|value| !value.is_empty());
-    let mut loaded = config::load_from(&cwd, &scan_root, args.config.as_deref())?;
+    let in_working_directory = matches!(scan_mode, ScanMode::Packaged | ScanMode::Paths);
+    let above = if in_working_directory && !explicit_config {
+        config_root_above(&cwd)?
+    } else {
+        None
+    };
+    let config_root = above.as_ref().map_or(&scan_root, |(root, _)| root);
+    let mut loaded = config::load_from(&cwd, config_root, args.config.as_deref())?;
+    if !loaded.found && in_working_directory {
+        loaded.warnings = vec![format!(
+            "WARN: no {} found in the working directory or at the repository root; scanning with built-in structural patterns only (0 watchlist needles). Pass --config or set DOXGUARD_CONFIG to use a config from another place.",
+            config::CONFIG_FILENAME
+        )];
+    }
+    if !loaded.found && scan_mode == ScanMode::CommitMsg {
+        loaded.warnings = vec![format!(
+            "WARN: no {} found at the repository root; the message is not compared with any term",
+            config::CONFIG_FILENAME
+        )];
+    }
+    if let Some((_, subdirectory)) = &above {
+        loaded.config.scan_subdirectory = subdirectory.clone();
+    }
     if args.strict {
         loaded.config.apply_strict();
     }
-    let watchlist_root = if explicit_config { &cwd } else { &scan_root };
+    let watchlist_root = if explicit_config { &cwd } else { config_root };
     let watchlists = watchlist::load(&loaded.config, watchlist_root, &process_env())?;
     if args.fail_on_empty_watchlist
         && !loaded.config.watchlists.is_empty()
@@ -564,12 +655,29 @@ fn run_scan(args: &ScanArgs) -> Result<u8> {
     let patterns = patterns::build(&loaded.config)?;
     let mut warnings = loaded.warnings;
     warnings.extend(watchlists.warnings);
+    let mut commit_running = false;
     let result = if scan_mode == ScanMode::History {
         scan::scan_history(
             &scan_root,
             &loaded.config,
             &watchlists.matcher,
             &patterns,
+            warnings,
+        )?
+    } else if let Some(file) = &args.commit_msg {
+        let bytes = std::fs::read(cwd.join(file)).with_context(|| {
+            format!(
+                "cannot read {}",
+                config::place("the commit message file", file)
+            )
+        })?;
+        let cleanup = message::Cleanup::of_running_commit(&cwd)?;
+        commit_running = cleanup.is_some();
+        scan::scan_message(
+            message::content(&bytes, cleanup.as_ref(), &loaded.config),
+            &scan_root,
+            &loaded.config,
+            &watchlists.matcher,
             warnings,
         )?
     } else {
@@ -630,10 +738,22 @@ fn run_scan(args: &ScanArgs) -> Result<u8> {
             }
         }
     }
-    let blocked = args.block
-        && !args.dry_run
-        && (!result.hits.is_empty() || (loaded.config.fail_on_skip && result.coverage_skips > 0));
-    Ok(u8::from(blocked))
+    let would_block =
+        !result.hits.is_empty() || (loaded.config.fail_on_skip && result.coverage_skips > 0);
+    // The report says BLOCKED also without --block, and --strict alone does not
+    // block, so a gate wired without --block would look like it works.
+    if would_block && !args.block && !args.dry_run && matches!(args.format, OutputFormat::Text) {
+        eprintln!(
+            "NOTE: report only; the exit code is 0. Add --block to exit 1 (--strict alone does not block)."
+        );
+    }
+    let blocks = would_block && args.block && !args.dry_run;
+    if blocks && commit_running && matches!(args.format, OutputFormat::Text) {
+        eprintln!(
+            "NOTE: no commit was made. The message is still in Git's COMMIT_EDITMSG file (MERGE_MSG for a merge)."
+        );
+    }
+    Ok(u8::from(blocks))
 }
 
 fn run_watch_add(args: &WatchAddArgs) -> Result<u8> {
@@ -753,14 +873,31 @@ fn try_run(cli: Cli) -> Result<u8> {
     }
 }
 
+/// The scan mode for a copy of this program that Git started as a hook: the
+/// file name tells which one, and `commit-msg` gets the message file.
+fn hook_mode() -> Option<OsString> {
+    let hook = std::env::current_exe().ok()?.file_stem()?.to_owned();
+    let mut arguments = std::env::args_os().skip(1);
+    match (hook.to_str()?, arguments.next(), arguments.next()) {
+        ("pre-commit", None, _) => Some("--staged".into()),
+        ("commit-msg", Some(file), None) if !file.to_string_lossy().starts_with('-') => {
+            let mut mode = OsString::from("--commit-msg=");
+            mode.push(file);
+            Some(mode)
+        }
+        _ => None,
+    }
+}
+
 pub fn run() -> ExitCode {
-    let invoked_as_hook = std::env::args_os().count() == 1
-        && std::env::current_exe()
-            .ok()
-            .and_then(|path| path.file_stem().map(|stem| stem == "pre-commit"))
-            .unwrap_or(false);
-    let parsed = if invoked_as_hook {
-        Cli::try_parse_from(["doxguard", "scan", "--staged", "--block", "--strict"])
+    let parsed = if let Some(mode) = hook_mode() {
+        Cli::try_parse_from([
+            "doxguard".into(),
+            "scan".into(),
+            mode,
+            "--block".into(),
+            "--strict".into(),
+        ])
     } else {
         Cli::try_parse()
     };
@@ -1164,6 +1301,8 @@ mod redaction_tests {
                 total_files: 1,
                 exempt_or_skipped: 0,
                 coverage_skips: 0,
+                skipped_binary: 0,
+                skipped_built_in_exempt: 0,
                 watchlist_needles: 1,
                 structural_patterns: 0,
                 hits: vec![ScanHit {
@@ -1304,6 +1443,8 @@ mod redaction_tests {
             total_files: 1,
             exempt_or_skipped: 0,
             coverage_skips: 0,
+            skipped_binary: 0,
+            skipped_built_in_exempt: 0,
             watchlist_needles: 3,
             structural_patterns: 0,
             hits,
@@ -1337,6 +1478,8 @@ mod redaction_tests {
                 total_files: total,
                 exempt_or_skipped: 0,
                 coverage_skips,
+                skipped_binary: 0,
+                skipped_built_in_exempt: 0,
                 watchlist_needles: 1,
                 structural_patterns: 2,
                 hits,

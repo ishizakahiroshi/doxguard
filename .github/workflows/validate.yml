@@ -107,5 +107,7 @@ jobs:
         run: ./target/release/doxguard scan --all-tracked --block --strict
       - name: Check npm launcher syntax
         run: node --check bin/doxguard.js
+      - name: Test npm launcher and review page script
+        run: node --test tests/launcher.test.cjs tests/review-ui.test.cjs
       - name: Verify npm package file list
         run: npm pack --dry-run --json --ignore-scripts

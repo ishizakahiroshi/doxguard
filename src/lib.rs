@@ -1,8 +1,11 @@
 pub mod cli;
 pub mod config;
+pub mod folding;
+mod message;
 pub mod patterns;
 pub mod review;
 pub mod scaffold;
 pub mod scan;
+mod utf16;
 pub mod watch;
 pub mod watchlist;
