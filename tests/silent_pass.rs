@@ -61,7 +61,7 @@ fn repository(root: &Path, list: &str) -> std::path::PathBuf {
     git(&repo, &["config", "user.email", "fixture@example.com"]);
     git(&repo, &["config", "core.autocrlf", "false"]);
     let config = serde_json::json!({
-        "watchlists": [{"type": "lines", "path": root.join("terms.txt")}]
+        "watchlists": [{"type": "lines", "path": "../terms.txt"}]
     });
     fs::write(repo.join("doxguard.config.json"), config.to_string()).unwrap();
     repo

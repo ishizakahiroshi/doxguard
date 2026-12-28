@@ -65,7 +65,7 @@ fn repository(root: &Path, terms: &str, settings: Value) -> PathBuf {
     git(&repo, &["config", "core.autocrlf", "false"]);
     git(&repo, &["config", "core.precomposeunicode", "false"]);
     let mut config = settings;
-    config["watchlists"] = json!([{"type": "lines", "path": root.join("terms.txt")}]);
+    config["watchlists"] = json!([{"type": "lines", "path": "../terms.txt"}]);
     fs::write(repo.join("doxguard.config.json"), config.to_string()).unwrap();
     fs::write(repo.join(".gitignore"), "/.doxguard/reports/\n").unwrap();
     commit(&repo);
