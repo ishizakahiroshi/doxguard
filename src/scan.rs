@@ -1112,13 +1112,14 @@ pub fn path_is_exempt(path: &str, exempt: &str) -> bool {
     if path.split('/').any(|component| component == "..") {
         return false;
     }
-    if path == exempt {
-        return true;
+    // Compare components so interior `.` and repeated separators are harmless.
+    // A directory entry must not exempt a regular file of the same name.
+    let target = Path::new(&path);
+    let exempt = Path::new(exempt);
+    if target == exempt {
+        return is_directory == path.ends_with('/');
     }
-    if is_directory && path.starts_with(&format!("{exempt}/")) {
-        return true;
-    }
-    false
+    is_directory && target.starts_with(exempt)
 }
 
 fn classify_path(path: &str, cwd: &Path, config: &Config, mode: ScanMode) -> Eligibility {
@@ -2286,7 +2287,25 @@ fn hunk_range(hunk: &Regex, line: &str) -> Result<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddedLines, LinesEnd, nul_paths, staged_read_complete};
+    use super::{AddedLines, LinesEnd, nul_paths, path_is_exempt, staged_read_complete};
+
+    #[test]
+    fn directory_exemptions_do_not_match_same_named_files() {
+        assert!(!path_is_exempt("generated", "generated/"));
+        assert!(path_is_exempt("generated/note.txt", "generated/"));
+        assert!(!path_is_exempt("generated/note.txt", "generated"));
+    }
+
+    #[test]
+    fn exemptions_match_literal_path_components() {
+        for path in ["docs/./[a].md", "docs//[a].md"] {
+            assert!(path_is_exempt(path, "docs/[a].md"));
+        }
+        assert!(path_is_exempt("docs//./nested/a.md", "docs/nested/"));
+        assert!(!path_is_exempt("docs/a.md", "docs/*.md"));
+        assert!(!path_is_exempt("docs/a.md", "docs/[a].md"));
+        assert!(!path_is_exempt("docs/../a.md", "docs/"));
+    }
 
     #[test]
     fn staged_reads_count_only_when_every_byte_arrived_and_git_succeeded() {

@@ -25,6 +25,7 @@ pub struct WatchlistItem {
 pub struct WatchlistMatcher {
     items: Vec<WatchlistItem>,
     matcher: Option<AhoCorasick>,
+    folding: Folding,
     folded: Option<FoldedMatcher>,
     statistics: WatchlistStatistics,
 }
@@ -33,7 +34,6 @@ pub struct WatchlistMatcher {
 /// (see [`Folding`]). It only adds to what the plain matcher finds.
 #[derive(Debug)]
 struct FoldedMatcher {
-    folding: Folding,
     matcher: AhoCorasick,
     /// Per pattern, the items that share the folded form, in load order.
     items: Vec<Vec<usize>>,
@@ -73,7 +73,6 @@ impl FoldedMatcher {
             return Ok(None);
         }
         Ok(Some(Self {
-            folding,
             matcher: AhoCorasickBuilder::new()
                 .match_kind(MatchKind::Standard)
                 .build(&patterns)?,
@@ -87,13 +86,14 @@ impl FoldedMatcher {
     fn occurrences(
         &self,
         items: &[WatchlistItem],
+        folding: Folding,
         line: &str,
         maximum: usize,
     ) -> Vec<(usize, std::ops::Range<usize>)> {
-        if self.plain_needles && self.folding.is_plain(line) {
+        if self.plain_needles && folding.is_plain(line) {
             return Vec::new();
         }
-        let folded = self.folding.fold(line);
+        let folded = folding.fold(line);
         self.matcher
             .find_overlapping_iter(&folded.text)
             .filter_map(|found| {
@@ -104,11 +104,11 @@ impl FoldedMatcher {
                     return None;
                 }
                 // Two plain spellings that differ (`É` and `é`) are not the same term.
-                let plain = self.folding.is_plain(text);
+                let plain = folding.is_plain(text);
                 let index = *shared
                     .iter()
-                    .find(|&&index| !(plain && self.folding.is_plain(&items[index].needle)))?;
-                let word = |character| self.folding.is_ascii_word(character);
+                    .find(|&&index| !(plain && folding.is_plain(&items[index].needle)))?;
+                let word = |character| folding.is_ascii_word(character);
                 (!cut_from_a_word(&items[index].needle, line, &span, maximum, word))
                     .then_some((index, span))
             })
@@ -171,6 +171,7 @@ impl WatchlistMatcher {
         Ok(Self {
             items,
             matcher,
+            folding,
             folded,
             statistics,
         })
@@ -246,16 +247,21 @@ impl WatchlistMatcher {
         maximum: usize,
     ) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> + 'a {
         let folded = self.folded.as_ref().map_or_else(Vec::new, |folded| {
-            folded.occurrences(&self.items, line, maximum)
+            folded.occurrences(&self.items, self.folding, line, maximum)
         });
         self.matcher
             .as_ref()
             .into_iter()
             .flat_map(move |matcher| matcher.find_overlapping_iter(line))
             .filter_map(move |found| {
+                if !self.folding.is_boundary(line, found.start())
+                    || !self.folding.is_boundary(line, found.end())
+                {
+                    return None;
+                }
                 let index = found.pattern().as_usize();
                 let needle = &self.items[index].needle;
-                let word = |character: char| character.is_ascii_alphanumeric();
+                let word = |character| self.folding.is_ascii_word(character);
                 (!cut_from_a_word(needle, line, &found.range(), maximum, word))
                     .then_some((index, found.range()))
             })
@@ -661,6 +667,49 @@ pub fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matcher(terms: &[&str], width_insensitive: bool) -> WatchlistMatcher {
+        let items = terms
+            .iter()
+            .map(|term| WatchlistItem {
+                needle: term.to_string(),
+                source: "fixture".to_owned(),
+            })
+            .collect();
+        let folding = Folding {
+            width_insensitive,
+            ..Default::default()
+        };
+        WatchlistMatcher::with_folding(items, folding, &HashSet::new()).unwrap()
+    }
+
+    #[test]
+    fn matches_do_not_split_a_voiced_kana() {
+        for width in [false, true] {
+            let terms = matcher(&["Xカ", "Xｶ", "Xガ"], width);
+            for text in ["Xガ", "Xカ\u{3099}"]
+                .into_iter()
+                .chain(width.then_some("Xｶﾞ"))
+            {
+                let mut hits = terms.matches(text);
+                assert_eq!(hits.next().unwrap().needle, "Xガ");
+                assert!(hits.next().is_none());
+            }
+            assert_eq!(terms.matches("Xカ").count(), 1);
+        }
+    }
+
+    #[test]
+    fn short_terms_respect_full_width_neighbours_when_enabled() {
+        for width in [false, true] {
+            let terms = matcher(&["abc"], width);
+            for text in ["Ａabc", "abcＡ"] {
+                let count = terms.matches_spanned_with_boundary(text, 3).count();
+                assert_eq!(count, usize::from(!width));
+            }
+            assert_eq!(terms.matches_spanned_with_boundary("「abc」", 3).count(), 1);
+        }
+    }
 
     #[test]
     fn overlapping_needles_are_all_reported_once() {

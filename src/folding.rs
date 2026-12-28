@@ -71,6 +71,26 @@ impl Folding {
                 && matches!(character, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ'))
     }
 
+    fn decompose(self, character: char, emit: impl FnMut(char)) {
+        if self.width_insensitive && is_width_form(character) {
+            decompose_compatible(character, emit);
+        } else {
+            decompose_canonical(character, emit);
+        }
+    }
+
+    /// A literal match must respect the same units as a folded match.
+    pub(crate) fn is_boundary(self, text: &str, at: usize) -> bool {
+        if at == 0 || at == text.len() || text.as_bytes()[at].is_ascii() {
+            return true;
+        }
+        let mut first = None;
+        self.decompose(text[at..].chars().next().unwrap(), |part| {
+            first.get_or_insert(part);
+        });
+        first.is_some_and(begins_unit)
+    }
+
     pub(crate) fn fold(self, original: &str) -> Folded {
         fn flush(marks: &mut Vec<char>, text: &mut String) {
             marks.sort_by_key(|mark| canonical_combining_class(*mark));
@@ -83,11 +103,7 @@ impl Folding {
         let mut decomposed = Vec::new();
         for (offset, character) in original.char_indices() {
             decomposed.clear();
-            if self.width_insensitive && is_width_form(character) {
-                decompose_compatible(character, |part| decomposed.push(part));
-            } else {
-                decompose_canonical(character, |part| decomposed.push(part));
-            }
+            self.decompose(character, |part| decomposed.push(part));
             if self.ascii_case_insensitive {
                 decomposed.iter_mut().for_each(char::make_ascii_lowercase);
             }
